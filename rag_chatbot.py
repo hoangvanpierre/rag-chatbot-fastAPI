@@ -22,11 +22,22 @@ def translate_to_english(text: str) -> str:
         # Nếu dịch lỗi, dùng tạm câu gốc
         return text
 
-def build_rag_prompt(question: str, document_name: str = None, top_k: int = 3) -> str:
+def build_rag_prompt(
+    question: str,
+    document_name: str = None,
+    top_k: int = 3,
+    *,
+    document_id: str | None = None,
+) -> str:
     
     question_for_search = translate_to_english(question)
     
-    relevant_chunks = search_similar_chunks(question_for_search, top_k=top_k, document_name=document_name)
+    relevant_chunks = search_similar_chunks(
+        question_for_search,
+        top_k=top_k,
+        document_name=document_name,
+        document_id=document_id,
+    )
     context = "\n\n".join(relevant_chunks)
     
     prompt = f"""Dựa vào đoạn văn bản sau, hãy trả lời câu hỏi. 
@@ -67,9 +78,14 @@ def generate_answer_with_model(prompt: str, model_name: str) -> dict:
     }
 
 
-def ask_question(question: str, document_name: str = None) -> str:
+def ask_question(
+    question: str,
+    document_name: str = None,
+    *,
+    document_id: str | None = None,
+) -> str:
     
-    prompt = build_rag_prompt(question, document_name)
+    prompt = build_rag_prompt(question, document_name, document_id=document_id)
     print("=" * 50)
     print("PROMPT GỬI ĐI:")
     print(prompt)
@@ -80,9 +96,14 @@ def ask_question(question: str, document_name: str = None) -> str:
     return result["answer"]
 
 
-def compare_models(question: str, document_name: str = None) -> list[dict]:
+def compare_models(
+    question: str,
+    document_name: str = None,
+    *,
+    document_id: str | None = None,
+) -> list[dict]:
     
-    prompt = build_rag_prompt(question, document_name)
+    prompt = build_rag_prompt(question, document_name, document_id=document_id)
     
     models_to_test = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
     results = [generate_answer_with_model(prompt, model_name=m) for m in models_to_test]

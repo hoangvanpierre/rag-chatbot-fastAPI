@@ -56,6 +56,47 @@ def add_chunks_to_db(chunks: list[str], document_name: str, document_id: str) ->
     return document_id
 
 
+def list_documents() -> list[dict[str, str | int]]:
+    """Liệt kê các document đã có identity metadata trong collection.
+
+    Chỉ đọc metadata (không tải document text/embedding). Chunk chưa có
+    document_id (legacy chưa migrate) bị bỏ qua. Kết quả sắp xếp theo
+    document_name rồi document_id để ổn định giữa các lần gọi.
+    """
+    results = _get_collection().get(include=["metadatas"]) or {}
+    metadatas = results.get("metadatas") or []
+
+    documents: dict[str, dict[str, str | int]] = {}
+    for metadata in metadatas:
+        if not metadata:
+            continue
+
+        document_id = metadata.get("document_id")
+        if not isinstance(document_id, str) or not document_id.strip():
+            continue
+
+        document_name = metadata.get("document_name")
+        if not isinstance(document_name, str):
+            document_name = ""
+
+        existing = documents.get(document_id)
+        if existing is None:
+            documents[document_id] = {
+                "document_id": document_id,
+                "document_name": document_name,
+                "chunk_count": 1,
+            }
+        else:
+            existing["chunk_count"] = int(existing["chunk_count"]) + 1
+            if not existing["document_name"] and document_name:
+                existing["document_name"] = document_name
+
+    return sorted(
+        documents.values(),
+        key=lambda item: (str(item["document_name"]), str(item["document_id"])),
+    )
+
+
 def search_similar_chunks(
     query: str,
     top_k: int = 3,

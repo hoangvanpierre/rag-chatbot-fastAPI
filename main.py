@@ -1,15 +1,30 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, field_validator
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+from pathlib import Path
 import os
 import re
 import tempfile
 import uuid
 from pdf_processor import extract_text_from_pdf, chunk_text
-from vector_store import add_chunks_to_db
-from rag_chatbot import ask_question, compare_models
+from vector_store import add_chunks_to_db, list_documents
+from rag_chatbot import LLMAPIError, answer_question, compare_models
 
 app = FastAPI(title = "RAG Chatbot API")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.exception_handler(LLMAPIError)
+async def llm_api_error_handler(request, exc):
+    """Không trả chi tiết upstream/API key ra client."""
+    return JSONResponse(
+        status_code=502,
+        content={"detail": "Không thể hoàn tất yêu cầu do lỗi từ dịch vụ AI."},
+    )
+
 
 # --- Upload constraints ---
 MAX_FILE_SIZE = 10 * 1024 * 1024            # 10 MB
@@ -157,10 +172,22 @@ class QuestionRequest(BaseModel):
 
 class AnswerResponse(BaseModel):
     answer: str
+    model: str
+    response_time_seconds: float
+    usage: dict = Field(default_factory=dict)
 
 class CompareModelsResponse(BaseModel):
     question: str
     results: list[dict]
+
+class DocumentSummary(BaseModel):
+    document_id: str
+    document_name: str
+    chunk_count: int
+
+class DocumentsResponse(BaseModel):
+    documents: list[DocumentSummary]
+    total: int
 
 @app.post("/upload-pdf")
 async def upload_pdf(file: UploadFile = File(...)):
@@ -236,16 +263,21 @@ async def upload_pdf(file: UploadFile = File(...)):
 
 @app.post("/ask", response_model=AnswerResponse)
 async def ask(request: QuestionRequest):
-    answer = ask_question(
+    result = answer_question(
         request.question,
         document_name=request.document_name,
         document_id=request.document_id,
     )
-    return AnswerResponse(answer=answer)
+    return AnswerResponse(
+        answer=result["answer"],
+        model=result.get("model", ""),
+        response_time_seconds=result.get("response_time_seconds", 0.0),
+        usage=result.get("usage") or {},
+    )
 
 @app.post("/compare-models", response_model=CompareModelsResponse)
 async def compare(request: QuestionRequest):
-    """So sánh câu trả lời + thời gian phản hồi giữa nhiều model Gemini"""
+    """Compatibility endpoint; currently returns one configured free model."""
     
     results = compare_models(
         request.question,
@@ -258,6 +290,11 @@ async def compare(request: QuestionRequest):
         results=results
     )
 
-@app.get("/")
+@app.get("/documents", response_model=DocumentsResponse)
+def get_documents():
+    documents = list_documents()
+    return DocumentsResponse(documents=documents, total=len(documents))
+
+@app.get("/", include_in_schema=False)
 async def root():
-    return {"message": "Rag chatbot API đang hoạt động"}
+    return FileResponse(STATIC_DIR / "index.html")

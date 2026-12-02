@@ -1,7 +1,7 @@
 """Unit tests for POST /upload-pdf.
 
-Mocks PDF extraction and ChromaDB writes — no Gemini API, no real PDF file,
-no running vector database.
+Mocks PDF extraction and ChromaDB writes — no OpenRouter API, no real PDF
+file, no running vector database.
 Run: python -m pytest -q test/test_upload.py
 """
 
@@ -10,16 +10,13 @@ import io
 import os
 import re
 import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.datastructures import UploadFile
-
-# main → rag_chatbot tạo genai.Client lúc import, nên cần env key.
-# Mọi call LLM nằm ngoài endpoint upload, nên key giả là đủ.
-os.environ.setdefault("GEMINI_API_KEY", "test-key-not-real")
 
 import main
 from main import (
@@ -29,6 +26,7 @@ from main import (
     RequestBodyLimitMiddleware,
     app,
 )
+from rag_chatbot import LLMAPIError, OPENROUTER_MODEL
 
 client = TestClient(app)
 
@@ -508,9 +506,19 @@ def test_upload_file_closed_on_failure():
 # Document ID propagation through API
 # ---------------------------------------------------------------------------
 
-def test_ask_forwards_document_id_and_document_name():
+def _ask_result():
+    return {
+        "answer": "answer",
+        "model": "actual/model:free",
+        "finish_reason": "stop",
+        "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        "response_time_seconds": 0.12,
+    }
+
+
+def test_ask_forwards_document_id_and_returns_model_metadata():
     document_id = str(uuid.uuid4())
-    with patch("main.ask_question", return_value="answer") as mock_ask:
+    with patch("main.answer_question", return_value=_ask_result()) as mock_answer:
         resp = client.post(
             "/ask",
             json={
@@ -521,8 +529,13 @@ def test_ask_forwards_document_id_and_document_name():
         )
 
     assert resp.status_code == 200
-    assert resp.json() == {"answer": "answer"}
-    mock_ask.assert_called_once_with(
+    assert resp.json() == {
+        "answer": "answer",
+        "model": "actual/model:free",
+        "response_time_seconds": 0.12,
+        "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+    }
+    mock_answer.assert_called_once_with(
         "What is this?",
         document_name="report.pdf",
         document_id=document_id,
@@ -530,11 +543,11 @@ def test_ask_forwards_document_id_and_document_name():
 
 
 def test_ask_without_filters_forwards_none():
-    with patch("main.ask_question", return_value="answer") as mock_ask:
+    with patch("main.answer_question", return_value=_ask_result()) as mock_answer:
         resp = client.post("/ask", json={"question": "What is this?"})
 
     assert resp.status_code == 200
-    mock_ask.assert_called_once_with(
+    mock_answer.assert_called_once_with(
         "What is this?",
         document_name=None,
         document_id=None,
@@ -544,7 +557,13 @@ def test_ask_without_filters_forwards_none():
 def test_compare_models_forwards_document_id():
     document_id = str(uuid.uuid4())
     results = [
-        {"model": "gemini-2.5-flash", "answer": "answer", "response_time_seconds": 0.1}
+        {
+            "model": OPENROUTER_MODEL,
+            "answer": "answer",
+            "response_time_seconds": 0.1,
+            "usage": {"total_tokens": 5},
+            "finish_reason": "stop",
+        }
     ]
     with patch("main.compare_models", return_value=results) as mock_compare:
         resp = client.post(
@@ -564,7 +583,7 @@ def test_compare_models_forwards_document_id():
 @pytest.mark.parametrize(
     "endpoint, target",
     [
-        ("/ask", "main.ask_question"),
+        ("/ask", "main.answer_question"),
         ("/compare-models", "main.compare_models"),
     ],
 )
@@ -577,3 +596,121 @@ def test_invalid_document_id_returns_422(endpoint, target):
 
     assert resp.status_code == 422
     mock_target.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint, target",
+    [
+        ("/ask", "main.answer_question"),
+        ("/compare-models", "main.compare_models"),
+    ],
+)
+def test_llm_error_maps_to_502(endpoint, target):
+    with patch(
+        target,
+        side_effect=LLMAPIError("sensitive upstream detail and secret"),
+    ):
+        resp = client.post(endpoint, json={"question": "What is this?"})
+
+    assert resp.status_code == 502
+    assert resp.json() == {
+        "detail": "Không thể hoàn tất yêu cầu do lỗi từ dịch vụ AI."
+    }
+    assert "sensitive upstream detail" not in resp.text
+    assert "secret" not in resp.text
+
+
+# ---------------------------------------------------------------------------
+# Document discovery endpoint
+# ---------------------------------------------------------------------------
+
+def test_get_documents_returns_schema_and_total():
+    documents = [
+        {
+            "document_id": str(uuid.uuid4()),
+            "document_name": "report.pdf",
+            "chunk_count": 3,
+            "internal_path": "/private/tmp/file.pdf",  # must be filtered out
+        },
+        {
+            "document_id": str(uuid.uuid4()),
+            "document_name": "report.pdf",
+            "chunk_count": 1,
+        },
+    ]
+
+    with patch("main.list_documents", return_value=documents):
+        resp = client.get("/documents")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == {
+        "documents": [
+            {
+                "document_id": documents[0]["document_id"],
+                "document_name": "report.pdf",
+                "chunk_count": 3,
+            },
+            {
+                "document_id": documents[1]["document_id"],
+                "document_name": "report.pdf",
+                "chunk_count": 1,
+            },
+        ],
+        "total": 2,
+    }
+    assert "internal_path" not in body["documents"][0]
+
+
+def test_get_documents_empty_collection():
+    with patch("main.list_documents", return_value=[]):
+        resp = client.get("/documents")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"documents": [], "total": 0}
+
+
+# ---------------------------------------------------------------------------
+# Browser UI and static assets
+# ---------------------------------------------------------------------------
+
+def test_root_serves_chat_ui():
+    resp = client.get("/")
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "RAG Chatbot" in resp.text
+    assert "/static/app.js" in resp.text
+    assert "/static/style.css" in resp.text
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("/static/style.css", "--accent"),
+        ("/static/app.js", "askQuestion"),
+    ],
+)
+def test_static_assets_are_served(path, expected):
+    resp = client.get(path)
+
+    assert resp.status_code == 200
+    assert expected in resp.text
+
+
+def test_docs_endpoint_remains_available():
+    resp = client.get("/docs")
+
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+
+
+def test_upload_script_does_not_shadow_global_document():
+    source = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert "for (const document of" not in source
+    assert "const document = selectedDocument()" not in source
+    assert "documentInfo" in source
+    assert "state.isUploading" in source

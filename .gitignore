@@ -1,4 +1,3 @@
-@"
 venv/
 __pycache__/
 *.pyc
@@ -6,4 +5,12 @@ __pycache__/
 chroma_db/
 chrome_db/
 data/
-"@ | Out-File -FilePath .gitignore -Encoding utf8
+
+@'
+
+# Local ChromaDB databases and backups - never commit
+chrome_db_backup*/
+chrome_db_docker_test/
+chrome_db_docker_test_backup*/
+data_docker_test/
+'@ | Add-Content .gitignore

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="RAG Chatbot — hỏi đáp tài liệu PDF cục bộ">
+  <title>RAG Chatbot</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <p class="eyebrow">LOCAL RAG WORKSPACE</p>
+      <h1>RAG Chatbot</h1>
+      <p class="subtitle">Chọn một tài liệu, đặt câu hỏi và xem câu trả lời có trích xuất từ nội dung PDF.</p>
+    </div>
+    <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API docs</a>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar" aria-label="Tài liệu">
+      <section class="panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">THƯ VIỆN</p>
+            <h2>Tài liệu</h2>
+          </div>
+          <span id="document-count" class="count-badge" aria-live="polite">0</span>
+        </div>
+        <div id="documents-loading" class="empty-state" role="status" aria-live="polite">
+          <strong>Đang tải tài liệu</strong>
+          <span>Vui lòng chờ trong giây lát.</span>
+        </div>
+        <div id="documents-empty" class="empty-state" hidden>
+          <strong>Chưa có tài liệu</strong>
+          <span>Tải lên một file PDF để bắt đầu.</span>
+        </div>
+        <div id="documents-error" class="empty-state empty-state-error" role="alert" hidden>
+          <strong>Không thể tải thư viện</strong>
+          <span id="documents-error-message">Vui lòng thử lại sau.</span>
+        </div>
+        <div id="document-list" class="document-list" role="list" hidden></div>
+      </section>
+
+      <section class="panel upload-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">NẠP TÀI LIỆU</p>
+            <h2>Thêm PDF</h2>
+          </div>
+        </div>
+        <label class="file-label" for="pdf-input">
+          <span class="file-icon" aria-hidden="true">PDF</span>
+          <span>
+            <strong>Chọn file PDF</strong>
+            <small>Tối đa 10 MB · chỉ nhận .pdf</small>
+          </span>
+        </label>
+        <input id="pdf-input" class="file-input" type="file" accept=".pdf,application/pdf">
+        <p id="selected-file" class="selected-file" aria-live="polite"></p>
+        <button id="upload-button" class="button button-secondary" type="button" disabled>
+          Tải lên và xử lý
+        </button>
+        <p id="upload-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+    </aside>
+
+    <section class="chat-panel" aria-label="Khung trò chuyện">
+      <div class="chat-heading">
+        <div>
+          <p class="eyebrow">TRÒ CHUYỆN</p>
+          <h2 id="selected-document-title">Chọn một tài liệu</h2>
+          <p id="selected-document-meta" class="muted">Câu trả lời chỉ dựa trên tài liệu đang chọn.</p>
+        </div>
+        <span id="chat-state" class="state-pill">Sẵn sàng</span>
+      </div>
+
+      <div id="messages" class="messages" aria-live="polite" aria-busy="false">
+        <div class="welcome-card">
+          <span class="welcome-mark" aria-hidden="true">◎</span>
+          <h3>Bắt đầu với một tài liệu</h3>
+          <p>Mỗi câu hỏi được truy xuất độc lập. Ứng dụng không lưu lịch sử trò chuyện trên server.</p>
+        </div>
+      </div>
+
+      <form id="chat-form" class="chat-form">
+        <label class="sr-only" for="question-input">Câu hỏi của bạn</label>
+        <textarea id="question-input" rows="3" placeholder="Hỏi điều gì đó về tài liệu đã chọn..." maxlength="4000" disabled></textarea>
+        <div class="composer-footer">
+          <span class="hint">Enter để gửi · Shift + Enter để xuống dòng</span>
+          <button id="send-button" class="button button-primary" type="submit" disabled>
+            Gửi câu hỏi
+          </button>
+        </div>
+        <p id="chat-status" class="status" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

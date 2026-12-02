@@ -1,0 +1,11 @@
+services:
+  rag-api:
+    build: .
+    container_name: rag-chatbot-api
+    ports:
+      - "8001:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./chrome_db_docker_test:/app/chrome_db
+      - ./data_docker_test:/app/data

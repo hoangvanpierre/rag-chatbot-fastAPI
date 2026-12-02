@@ -146,6 +146,113 @@ def test_same_filename_documents_are_independent(isolated_collection):
     assert set(a_docs).isdisjoint(b_docs)
 
 
+# ---------------------------------------------------------------------------
+# Document discovery
+# ---------------------------------------------------------------------------
+
+def test_list_documents_empty_collection(isolated_collection):
+    assert vector_store.list_documents() == []
+
+
+def test_list_documents_groups_chunks_by_document_id(isolated_collection):
+    vector_store.add_chunks_to_db(["A0", "A1", "A2"], "report.pdf", "doc-a")
+
+    documents = vector_store.list_documents()
+
+    assert documents == [
+        {
+            "document_id": "doc-a",
+            "document_name": "report.pdf",
+            "chunk_count": 3,
+        }
+    ]
+
+
+def test_list_documents_returns_multiple_documents_sorted(isolated_collection):
+    vector_store.add_chunks_to_db(["Z0", "Z1"], "zebra.pdf", "doc-z")
+    vector_store.add_chunks_to_db(["A0"], "alpha.pdf", "doc-a")
+    vector_store.add_chunks_to_db(["B0"], "beta.pdf", "doc-b")
+
+    documents = vector_store.list_documents()
+
+    assert [item["document_name"] for item in documents] == [
+        "alpha.pdf",
+        "beta.pdf",
+        "zebra.pdf",
+    ]
+    assert sum(item["chunk_count"] for item in documents) == 4
+
+
+def test_list_documents_keeps_same_filename_documents_separate(isolated_collection):
+    vector_store.add_chunks_to_db(["A0", "A1"], SHARED_FILENAME, "doc-a")
+    vector_store.add_chunks_to_db(["B0"], SHARED_FILENAME, "doc-b")
+
+    documents = vector_store.list_documents()
+
+    assert len(documents) == 2
+    assert documents == [
+        {
+            "document_id": "doc-a",
+            "document_name": SHARED_FILENAME,
+            "chunk_count": 2,
+        },
+        {
+            "document_id": "doc-b",
+            "document_name": SHARED_FILENAME,
+            "chunk_count": 1,
+        },
+    ]
+
+
+def test_list_documents_reads_metadata_only(monkeypatch):
+    class MetadataOnlyCollection:
+        def __init__(self):
+            self.include = None
+
+        def get(self, include):
+            self.include = include
+            return {
+                "ids": ["doc-a_chunk_0", "doc-a_chunk_1"],
+                "metadatas": [
+                    {
+                        "document_id": "doc-a",
+                        "document_name": "a.pdf",
+                        "chunk_index": 0,
+                    },
+                    {
+                        "document_id": "doc-a",
+                        "document_name": "a.pdf",
+                        "chunk_index": 1,
+                    },
+                ],
+            }
+
+    fake = MetadataOnlyCollection()
+    monkeypatch.setattr(vector_store, "collection", fake)
+
+    assert vector_store.list_documents() == [
+        {
+            "document_id": "doc-a",
+            "document_name": "a.pdf",
+            "chunk_count": 2,
+        }
+    ]
+    assert fake.include == ["metadatas"]
+
+
+def test_list_documents_skips_chunks_without_document_id(monkeypatch):
+    class LegacyCollection:
+        def get(self, include):
+            return {
+                "ids": ["legacy_chunk_0"],
+                "metadatas": [{"document_name": "legacy.pdf"}],
+            }
+
+    monkeypatch.setattr(vector_store, "collection", LegacyCollection())
+
+    assert vector_store.list_documents() == []
+
+
 def test_document_name_filter_remains_backward_compatible(isolated_collection):
     _add_two_documents()
 

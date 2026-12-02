@@ -1,6 +1,16 @@
+.git/
 venv/
+.venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+
 .env
-chroma_db/
+.env.*
+!.env.example
+
+chrome_db/
+chrome_db_backup*/
+chrome_db_docker_test/
 data/
+data_docker_test/

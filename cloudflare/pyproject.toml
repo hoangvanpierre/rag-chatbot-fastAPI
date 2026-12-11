@@ -1,0 +1,16 @@
+[project]
+name = "rag-chatbot-cloudflare"
+version = "0.1.0"
+description = "Prototype Cloudflare Python Worker cho RAG Chatbot"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi",
+    "httpx",
+    "python-multipart",
+]
+
+[dependency-groups]
+dev = [
+    "workers-py",
+    "workers-runtime-sdk",
+]

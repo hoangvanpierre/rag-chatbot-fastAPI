@@ -1,0 +1,6 @@
+# Minimal dependencies shared by CI test jobs.
+# Root application dependencies come from requirements.txt.
+pytest>=8,<10
+fastapi
+httpx
+python-multipart

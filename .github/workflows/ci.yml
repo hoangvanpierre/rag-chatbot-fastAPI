@@ -1,0 +1,84 @@
+name: CI
+
+'on':
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  root-tests:
+    name: Root FastAPI tests (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            .github/requirements-ci.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r .github/requirements-ci.txt
+      - name: Run root FastAPI tests
+        run: |
+          python -m pytest -q \
+            test/test_pdf_processor.py \
+            test/test_vector_store.py \
+            test/test_upload.py \
+            test/test_rag_chatbot.py \
+            test/test_migrate_document_ids.py
+
+  cloudflare-tests:
+    name: Cloudflare Worker host tests (Python 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/requirements-ci.txt
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r .github/requirements-ci.txt
+      - name: Run Cloudflare host test suite
+        run: |
+          python -m pytest -q cloudflare/tests
+
+  poc-tests:
+    name: Offline POC unit tests (Python 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/requirements-ci.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r .github/requirements-ci.txt
+      - name: Generate synthetic JWT/JWKS fixtures
+        run: |
+          node cloudflare/poc_jwt/fixtures/generate.mjs
+      - name: Run offline POC unit tests
+        run: |
+          python -m pytest -q cloudflare/poc_jwt/tests

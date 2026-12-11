@@ -9,8 +9,21 @@ __pycache__/
 .env.*
 !.env.example
 
+**/.dev.vars
+**/.dev.vars.*
+
+.crush/
+**/.wrangler/
+**/.venv-workers/
+**/python_modules/
+cloudflare/poc_jwt/tmp/
+cloudflare/poc_jwt/fixtures/generated.json
+cloudflare/poc_jwt/poc_jwks.py
+cloudflare/poc_jwt/workers_http.py
+
 chrome_db/
 chrome_db_backup*/
 chrome_db_docker_test/
+chrome_db_docker_test_backup*/
 data/
 data_docker_test/

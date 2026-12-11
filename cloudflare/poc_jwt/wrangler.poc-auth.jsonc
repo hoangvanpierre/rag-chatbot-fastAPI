@@ -1,0 +1,8 @@
+{
+  "name": "rag-chatbot-poc-auth",
+  "main": "poc_auth_worker.py",
+  "compatibility_date": "2026-12-09",
+  "compatibility_flags": ["python_workers", "fetch_redirect_error"],
+  "workers_dev": false,
+  "preview_urls": false
+}

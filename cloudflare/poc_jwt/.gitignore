@@ -1,0 +1,8 @@
+.wrangler/
+tmp/
+__pycache__/
+*.pyc
+fixtures/generated.json
+poc_jwks.py
+workers_http.py
+python_modules

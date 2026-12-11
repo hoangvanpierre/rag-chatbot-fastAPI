@@ -1,16 +1,22 @@
 venv/
+.venv/
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
 chroma_db/
 chrome_db/
 data/
-
-@'
 
 # Local ChromaDB databases and backups - never commit
 chrome_db_backup*/
 chrome_db_docker_test/
 chrome_db_docker_test_backup*/
 data_docker_test/
-'@ | Add-Content .gitignore
+
+# Local editor/test caches and logs
+.pytest_cache/
+.vscode/
+.crush/
+*.log

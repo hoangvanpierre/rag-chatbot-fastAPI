@@ -23,6 +23,11 @@ from urllib.parse import quote
 
 import httpx
 
+from document_names import (
+    build_registry_item_key,
+    canonical_document_name,
+    is_canonical_document_name,
+)
 from workers_http import create_async_client
 
 DEFAULT_BASE_URL = "https://api.cloudflare.com/client/v4"
@@ -67,6 +72,14 @@ class AISearchError(Exception):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class AISearchUnavailableError(AISearchError):
+    """Timeout, lỗi kết nối hoặc 5xx/429: kết quả upload có thể chưa rõ ràng."""
+
+
+class AISearchRejectedError(AISearchError):
+    """AI Search từ chối rõ ràng (4xx hoặc success=false)."""
 
 
 class AISearchConfigError(AISearchError):
@@ -354,6 +367,7 @@ class ItemRecord:
     created_at: str | None = None
     last_seen_at: str | None = None
     source_id: str | None = None
+    warnings: list[UploadWarning] = field(default_factory=list)
 
     @property
     def document_id(self) -> str | None:
@@ -364,8 +378,17 @@ class ItemRecord:
         return _as_str(self.metadata.get("document_name"))
 
     @property
+    def document_id_filterable(self) -> bool:
+        return not any(
+            warning.affects_document_id for warning in self.warnings
+        )
+
+    @property
     def searchable(self) -> bool:
-        return self.status == SEARCHABLE_STATUS
+        return (
+            self.status == SEARCHABLE_STATUS
+            and self.document_id_filterable
+        )
 
     def to_document(self) -> dict[str, Any]:
         document_id = self.document_id
@@ -553,7 +576,16 @@ class AISearchClient:
                 payload = decoded
         except ValueError:
             payload = {}
-        return self._error_from_payload(payload, status_code=response.status_code)
+        error = self._error_from_payload(
+            payload, status_code=response.status_code
+        )
+        if response.status_code in {408, 429} or response.status_code >= 500:
+            return AISearchUnavailableError(
+                str(error), status_code=response.status_code
+            )
+        return AISearchRejectedError(
+            str(error), status_code=response.status_code
+        )
 
     def _decode_payload(self, response: httpx.Response) -> dict[str, Any]:
         try:
@@ -569,7 +601,8 @@ class AISearchClient:
             )
 
         if payload.get("success") is False:
-            raise self._error_from_payload(payload)
+            error = self._error_from_payload(payload)
+            raise AISearchRejectedError(str(error)) from error
 
         return payload
 
@@ -584,11 +617,11 @@ class AISearchClient:
                 method, url, headers=self._headers(), **kwargs
             )
         except httpx.TimeoutException as exc:
-            raise AISearchError(
+            raise AISearchUnavailableError(
                 "Cloudflare AI Search không phản hồi trong thời gian cho phép."
             ) from exc
         except httpx.HTTPError as exc:
-            raise AISearchError(
+            raise AISearchUnavailableError(
                 "Không thể kết nối tới Cloudflare AI Search."
             ) from exc
 
@@ -602,15 +635,52 @@ class AISearchClient:
         filename: str,
         content: bytes,
         *,
+        document_id: str | None = None,
+        item_key: str | None = None,
+        document_name: str | None = None,
         wait_for_completion: bool = False,
     ) -> UploadedItem:
-        """Upload một PDF và trả về item đã được gắn document_id duy nhất."""
+        """Upload một PDF và trả về item đã được gắn document_id duy nhất.
+
+        Worker Task 1.2 truyền document_id lấy từ registry và item_key xác
+        định ``{document_id}-document.pdf``. Khi không truyền document_id,
+        hành vi cũ (tự sinh UUID) vẫn được giữ cho adapter độc lập.
+        """
         safe_name = validate_pdf(filename, content)
-        document_id = str(uuid.uuid4())
-        item_key = build_item_key(document_id, safe_name)
+        if document_id is None:
+            if item_key is not None:
+                raise AISearchRejectedError(
+                    "item_key chỉ được cung cấp cùng document_id."
+                )
+            document_id = str(uuid.uuid4())
+            item_key = build_item_key(document_id, safe_name)
+            metadata_name = (
+                document_name if document_name is not None else safe_name
+            )
+        else:
+            try:
+                document_id = str(uuid.UUID(document_id))
+            except (ValueError, AttributeError, TypeError) as exc:
+                raise AISearchRejectedError(
+                    "document_id không hợp lệ."
+                ) from exc
+            expected_key = build_registry_item_key(document_id)
+            if item_key is None:
+                item_key = expected_key
+            elif item_key != expected_key:
+                raise AISearchRejectedError(
+                    "item_key không khớp với document_id."
+                )
+            if document_name is None:
+                metadata_name = canonical_document_name(filename)
+            elif not is_canonical_document_name(document_name):
+                raise AISearchRejectedError("document_name không hợp lệ.")
+            else:
+                metadata_name = document_name
+
         metadata = {
             "document_id": document_id,
-            "document_name": safe_name,
+            "document_name": metadata_name,
         }
 
         data: dict[str, str] = {
@@ -645,7 +715,7 @@ class AISearchClient:
 
         return UploadedItem(
             document_id=document_id,
-            document_name=returned_name or safe_name,
+            document_name=returned_name or metadata_name,
             item_id=_as_str(result.get("id")) or "",
             key=_as_str(result.get("key")) or item_key,
             status=normalize_status(result.get("status"), default="queued"),
@@ -671,6 +741,7 @@ class AISearchClient:
             created_at=_as_str(data.get("created_at")),
             last_seen_at=_as_str(data.get("last_seen_at")),
             source_id=_as_str(data.get("source_id")),
+            warnings=_parse_upload_warnings(data.get("warnings")),
         )
 
     async def list_items(
@@ -752,6 +823,31 @@ class AISearchClient:
             total_count=_as_int(result_info.get("total_count"), len(items)),
             count=_as_int(result_info.get("count"), len(items)),
         )
+
+    async def find_item_by_key(self, key: str) -> ItemRecord | None:
+        """Tra cứu chính xác một item bằng key + source=builtin (Beta API).
+
+        Chỉ đọc một trang có giới hạn, không fallback sang list toàn bộ.
+        Lỗi HTTP/transport của Items List Beta được ném ra dưới dạng
+        AISearchError để caller coi là dịch vụ xác minh không khả dụng.
+        """
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key không được rỗng")
+        normalized_key = key.strip()
+        page = await self.list_items(
+            page=1,
+            per_page=50,
+            key=normalized_key,
+            source="builtin",
+        )
+        matches = [item for item in page.items if item.key == normalized_key]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise AISearchError(
+                "Cloudflare AI Search trả về nhiều item cùng key."
+            )
+        return matches[0]
 
     async def list_all_items(
         self,

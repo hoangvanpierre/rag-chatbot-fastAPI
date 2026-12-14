@@ -1,8 +1,11 @@
 import asyncio
+from dataclasses import replace
 import json
 import sys
 import types
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -31,9 +34,18 @@ from ai_search import (  # noqa: E402
     AISearchClient as RealAISearchClient,
     AISearchConfig,
     AISearchError,
+    AISearchRejectedError,
+    AISearchUnavailableError,
+    ItemRecord,
     SearchChunk,
     UploadedItem,
     UploadWarning,
+)
+from supabase_auth import InvalidTokenError  # noqa: E402
+from supabase_documents import (  # noqa: E402
+    DocumentPage,
+    DocumentRecord,
+    DocumentRegistryUnavailableError,
 )
 from openrouter import (  # noqa: E402
     NO_INFORMATION_ANSWER,
@@ -51,16 +63,27 @@ TOKEN = "secret-token-value"
 OPENROUTER_KEY = "openrouter-secret-key"
 INSTANCE = "rag-instance"
 BASE_URL = "https://api.cloudflare.test/client/v4"
+USER_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+USER_B_ID = "8a7b6c5d-4e3f-4a2b-9c1d-0e1f2a3b4c5d"
+ACCESS_TOKEN_B = "test-user-b-access-token"
+LEGACY_ID = "44444444-4444-4444-8444-444444444444"
+DOC_1_ID = "11111111-1111-4111-8111-111111111111"
+DOC_2_ID = "22222222-2222-4222-8222-222222222222"
+DOC_3_ID = "33333333-3333-4333-8333-333333333333"
+MISSING_ID = "99999999-9999-4999-8999-999999999999"
+ACCESS_TOKEN = "test-user-access-token"
+CREATED_AT = "2026-12-15T00:00:00+00:00"
+REVOKED_AT = "2026-12-15T01:00:00+00:00"
 
 DOC_COMPLETED = {
-    "document_id": "doc-1",
+    "document_id": DOC_1_ID,
     "document_name": "report.pdf",
     "chunk_count": 3,
     "status": "completed",
     "searchable": True,
 }
 DOC_QUEUED = {
-    "document_id": "doc-2",
+    "document_id": DOC_2_ID,
     "document_name": "queued.pdf",
     "chunk_count": 0,
     "status": "queued",
@@ -81,7 +104,160 @@ class EnvMiddleware:
 
 
 def make_client(env) -> TestClient:
-    return TestClient(EnvMiddleware(worker.app, env))
+    return TestClient(
+        EnvMiddleware(worker.app, env),
+        headers={"Authorization": f"Bearer {ACCESS_TOKEN}"},
+    )
+
+
+class FakeRegistrySession:
+    def __init__(self, factory):
+        self.factory = factory
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+    async def create_document(self, access_token, document_name):
+        self.factory.token_seen = access_token
+        self.factory.create_calls.append(document_name)
+        if self.factory.create_error is not None:
+            raise self.factory.create_error
+        record = DocumentRecord(
+            document_id=self.factory.create_document_id,
+            owner_id=self.factory.create_owner_id,
+            document_name=document_name,
+            created_at=CREATED_AT,
+            revoked_at=None,
+        )
+        self.factory.records[record.document_id] = record
+        self.factory.created_records.append(record)
+        return record
+
+    async def get_owned_document(
+        self,
+        access_token,
+        document_id,
+        *,
+        owner_id=None,
+        include_revoked=False,
+    ):
+        self.factory.get_calls.append(
+            (document_id, owner_id, include_revoked)
+        )
+        if self.factory.get_error is not None:
+            raise self.factory.get_error
+        record = self.factory.records.get(document_id)
+        if record is None:
+            return None
+        if owner_id is not None and record.owner_id.lower() != owner_id.lower():
+            return None
+        if not include_revoked and record.revoked_at is not None:
+            return None
+        return record
+
+    async def list_owned_documents(
+        self,
+        access_token,
+        owner_id,
+        *,
+        active_only=True,
+        page=1,
+        page_size=50,
+    ):
+        self.factory.list_calls.append(
+            (owner_id, active_only, page, page_size)
+        )
+        if self.factory.list_error is not None:
+            raise self.factory.list_error
+        active = []
+        for record in self.factory.records.values():
+            if record.owner_id.lower() != owner_id.lower():
+                continue
+            if active_only and record.revoked_at is not None:
+                continue
+            active.append(record)
+        start = (page - 1) * page_size
+        page_records = active[start:start + page_size]
+        has_more = len(active) > start + page_size
+        return DocumentPage(
+            records=page_records,
+            page=page,
+            page_size=page_size,
+            has_more=has_more,
+            next_page=page + 1 if has_more else None,
+        )
+
+    async def revoke_document(self, access_token, document_id, *, owner_id):
+        self.factory.revoke_calls.append((document_id, owner_id))
+        if self.factory.revoke_error is not None:
+            raise self.factory.revoke_error
+        if self.factory.revoke_apply_then_raise_once:
+            self.factory.revoke_apply_then_raise_once = False
+            current = self.factory.records.get(document_id)
+            if current is not None:
+                self.factory.records[document_id] = replace(
+                    current, revoked_at=REVOKED_AT
+                )
+            raise DocumentRegistryUnavailableError("ambiguous_patch")
+        current = self.factory.records.get(document_id)
+        if (
+            current is None
+            or current.owner_id.lower() != owner_id.lower()
+            or current.revoked_at is not None
+        ):
+            return None
+        updated = replace(current, revoked_at=REVOKED_AT)
+        self.factory.records[document_id] = updated
+        return updated
+
+
+class FakeRegistryFactory:
+    def __init__(self):
+        self.records = {
+            DOC_1_ID: DocumentRecord(
+                DOC_1_ID, USER_ID, "report.pdf", CREATED_AT, None
+            ),
+            DOC_2_ID: DocumentRecord(
+                DOC_2_ID, USER_ID, "queued.pdf", CREATED_AT, None
+            ),
+            DOC_3_ID: DocumentRecord(
+                DOC_3_ID, USER_ID, "document.pdf", CREATED_AT, None
+            ),
+        }
+        self.create_document_id = DOC_1_ID
+        self.create_owner_id = USER_ID
+        self.token_seen = None
+        self.create_calls = []
+        self.created_records = []
+        self.get_calls = []
+        self.list_calls = []
+        self.revoke_calls = []
+        self.create_error = None
+        self.get_error = None
+        self.list_error = None
+        self.revoke_error = None
+        self.revoke_apply_then_raise_once = False
+
+    def from_env(self, env, **kwargs):
+        return FakeRegistrySession(self)
+
+
+@pytest.fixture(autouse=True)
+def registry(monkeypatch):
+    async def fake_authenticate(authorization, env, *, now=None):
+        if not isinstance(authorization, str) or not authorization.startswith(
+            "Bearer "
+        ):
+            raise InvalidTokenError("missing_token")
+        return SimpleNamespace(subject=USER_ID)
+
+    monkeypatch.setattr(worker, "authenticate_request", fake_authenticate)
+    factory = FakeRegistryFactory()
+    monkeypatch.setattr(worker, "DocumentRegistryClient", factory)
+    return factory
 
 
 class FakeAssetResponse:
@@ -120,14 +296,71 @@ class FakeSession:
         filename: str,
         content: bytes,
         *,
+        document_id: str | None = None,
+        item_key: str | None = None,
+        document_name: str | None = None,
         wait_for_completion: bool = False,
     ):
         self.factory.upload_calls.append(
             (filename, content, wait_for_completion)
         )
+        self.factory.upload_kwargs.append(
+            {
+                "document_id": document_id,
+                "item_key": item_key,
+                "document_name": document_name,
+            }
+        )
         if self.factory.upload_error is not None:
             raise self.factory.upload_error
         return self.factory.upload_result
+
+    async def find_item_by_key(self, key: str):
+        self.factory.lookup_calls.append(key)
+        responses = self.factory.lookup_responses
+        if responses is not None:
+            index = min(len(self.factory.lookup_calls) - 1, len(responses) - 1)
+            response = responses[index]
+            if isinstance(response, Exception):
+                raise response
+            return response
+        if self.factory.documents_error is not None:
+            raise self.factory.documents_error
+        documents = self.factory.documents_result.get("documents", [])
+        for doc in documents:
+            if not isinstance(doc, dict):
+                continue
+            expected = f"{doc.get('document_id')}-document.pdf"
+            if expected == key:
+                return ItemRecord(
+                    id=f"item-{doc.get('document_id')}",
+                    key=key,
+                    status=str(doc.get("status") or "error"),
+                    chunks_count=int(doc.get("chunk_count") or 0),
+                    metadata={
+                        "document_id": doc.get("document_id"),
+                        "document_name": doc.get("document_name"),
+                    },
+                    warnings=[],
+                )
+        upload_result = self.factory.upload_result
+        if (
+            isinstance(upload_result, UploadedItem)
+            and upload_result.key == key
+        ):
+            metadata = upload_result.metadata or {
+                "document_id": upload_result.document_id,
+                "document_name": upload_result.document_name,
+            }
+            return ItemRecord(
+                id=upload_result.item_id,
+                key=upload_result.key,
+                status=upload_result.status,
+                chunks_count=upload_result.chunk_count,
+                metadata=metadata,
+                warnings=list(upload_result.warnings),
+            )
+        return None
 
     async def list_documents(
         self,
@@ -163,6 +396,7 @@ class FakeClientFactory:
         upload_error=None,
         documents_error=None,
         search_error=None,
+        lookup_responses=None,
     ):
         self.upload_result = upload_result
         self.documents_result = documents_result or {
@@ -173,9 +407,12 @@ class FakeClientFactory:
         self.upload_error = upload_error
         self.documents_error = documents_error
         self.search_error = search_error
+        self.lookup_responses = lookup_responses
         self.env_seen = None
         self.upload_calls = []
+        self.upload_kwargs = []
         self.list_calls = []
+        self.lookup_calls = []
         self.search_calls = []
 
     def from_env(self, env, **kwargs):
@@ -233,7 +470,7 @@ class FakeOpenRouterFactory:
 def uploaded_item(
     *,
     status: str = "queued",
-    document_id: str = "doc-1",
+    document_id: str = DOC_1_ID,
     document_name: str = "report.pdf",
     chunk_count: int = 0,
     warnings: list[UploadWarning] | None = None,
@@ -242,48 +479,33 @@ def uploaded_item(
         document_id=document_id,
         document_name=document_name,
         item_id="item-1",
-        key=f"{document_id}-{document_name}",
+        key=f"{document_id}-document.pdf",
         status=status,
         chunk_count=chunk_count,
         warnings=warnings or [],
     )
 
 
-def item_payload(
-    document_id: str,
-    status: str,
-    chunks_count: int,
-    name: str = "document.pdf",
-) -> dict:
-    return {
-        "id": f"item-{document_id}",
-        "key": f"{document_id}-{name}",
-        "status": status,
-        "chunks_count": chunks_count,
-        "metadata": {
-            "document_id": document_id,
-            "document_name": name,
-        },
-    }
-
-
-def list_payload(
-    items: list[dict],
+def item_record(
     *,
-    page: int,
-    per_page: int,
-    total_count: int,
-) -> dict:
-    return {
-        "success": True,
-        "result": items,
-        "result_info": {
-            "page": page,
-            "per_page": per_page,
-            "total_count": total_count,
-            "count": len(items),
+    document_id: str = DOC_1_ID,
+    document_name: str = "report.pdf",
+    status: str = "queued",
+    chunks_count: int = 0,
+    key: str | None = None,
+    warnings: list[UploadWarning] | None = None,
+) -> ItemRecord:
+    return ItemRecord(
+        id="item-1",
+        key=key or f"{document_id}-document.pdf",
+        status=status,
+        chunks_count=chunks_count,
+        metadata={
+            "document_id": document_id,
+            "document_name": document_name,
         },
-    }
+        warnings=warnings or [],
+    )
 
 
 def test_health_and_ai_search_status():
@@ -346,7 +568,7 @@ def test_upload_valid_pdf(monkeypatch):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["document_id"] == "doc-1"
+    assert payload["document_id"] == DOC_1_ID
     assert payload["document_name"] == "report.pdf"
     assert payload["status"] == "queued"
     assert payload["chunk_count"] == 0
@@ -361,10 +583,16 @@ def test_upload_valid_pdf(monkeypatch):
     assert filename == "../report.pdf"
     assert content == PDF_BYTES
     assert wait_for_completion is False
+    assert factory.upload_kwargs[0] == {
+        "document_id": DOC_1_ID,
+        "item_key": f"{DOC_1_ID}-document.pdf",
+        "document_name": "report.pdf",
+    }
+    assert factory.lookup_calls == [f"{DOC_1_ID}-document.pdf"]
 
 
-def test_upload_completed_with_document_id_warning_is_not_ready(
-    monkeypatch,
+def test_upload_document_id_warning_revokes_and_fails(
+    monkeypatch, registry
 ):
     warning = UploadWarning(
         code="custom_metadata_field_not_filterable",
@@ -386,18 +614,12 @@ def test_upload_completed_with_document_id_warning_is_not_ready(
             files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
         )
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["status"] == "completed"
-    assert payload["searchable"] is False
-    assert payload["retrieval_ready"] is False
-    assert payload["document_id_filterable"] is False
-    assert payload["warnings"][0]["code"] == (
-        "custom_metadata_field_not_filterable"
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
     )
-    assert payload["warnings"][0]["recognized"] is True
-    assert payload["document_id_warnings"][0]["field"] == "document_id"
-    assert "chưa thể" in payload["message"]
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert registry.revoke_calls == [(DOC_1_ID, USER_ID)]
 
 
 @pytest.mark.parametrize(
@@ -446,7 +668,7 @@ def test_upload_missing_configuration_returns_503():
         documents = client.get("/documents")
         search = client.post(
             "/api/search",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_2_ID},
         )
 
     assert upload.status_code == 503
@@ -456,53 +678,23 @@ def test_upload_missing_configuration_returns_503():
         assert "chưa được cấu hình" in response.json()["detail"]
 
 
-def test_documents_route_paginates_and_exposes_status(monkeypatch):
-    requested_pages: list[int] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["per_page"] == "50"
-        assert request.url.params["source"] == "builtin"
-        page = int(request.url.params["page"])
-        requested_pages.append(page)
-        if page == 1:
-            return httpx.Response(
-                200,
-                json=list_payload(
-                    [
-                        item_payload("doc-1", "completed", 2),
-                        item_payload("doc-2", "queued", 0),
-                    ],
-                    page=1,
-                    per_page=50,
-                    total_count=3,
-                ),
-            )
-        return httpx.Response(
-            200,
-            json=list_payload(
-                [item_payload("doc-3", "completed", 1)],
-                page=2,
-                per_page=50,
-                total_count=3,
-            ),
-        )
-
-    class RealFactory:
-        def from_env(self, env, **kwargs):
-            config = AISearchConfig(
-                account_id=ACCOUNT_ID,
-                api_token=TOKEN,
-                instance=INSTANCE,
-                base_url=BASE_URL,
-            )
-            http_client = httpx.AsyncClient(
-                transport=httpx.MockTransport(handler)
-            )
-            return RealAISearchClient(
-                config, http_client=http_client
-            )
-
-    monkeypatch.setattr(worker, "AISearchClient", RealFactory())
+def test_documents_route_lists_only_verified_registry_documents(
+    monkeypatch, registry
+):
+    third = {
+        "document_id": DOC_3_ID,
+        "document_name": "document.pdf",
+        "chunk_count": 1,
+        "status": "completed",
+        "searchable": True,
+    }
+    ai_factory = FakeClientFactory(
+        documents_result={
+            "documents": [DOC_COMPLETED, DOC_QUEUED, third],
+            "total": 3,
+        }
+    )
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
 
     with make_client({}) as client:
         response = client.get("/documents")
@@ -514,13 +706,17 @@ def test_documents_route_paginates_and_exposes_status(monkeypatch):
         document["document_id"]: document
         for document in payload["documents"]
     }
-    assert documents["doc-1"]["status"] == "completed"
-    assert documents["doc-1"]["searchable"] is True
-    assert documents["doc-1"]["chunk_count"] == 2
-    assert documents["doc-2"]["status"] == "queued"
-    assert documents["doc-2"]["searchable"] is False
-    assert documents["doc-3"]["status"] == "completed"
-    assert requested_pages == [1, 2]
+    assert documents[DOC_1_ID]["status"] == "completed"
+    assert documents[DOC_1_ID]["searchable"] is True
+    assert documents[DOC_1_ID]["chunk_count"] == 3
+    assert documents[DOC_2_ID]["status"] == "queued"
+    assert documents[DOC_2_ID]["searchable"] is False
+    assert documents[DOC_3_ID]["status"] == "completed"
+    assert ai_factory.lookup_calls == [
+        f"{DOC_1_ID}-document.pdf",
+        f"{DOC_2_ID}-document.pdf",
+        f"{DOC_3_ID}-document.pdf",
+    ]
 
 
 def test_search_document_not_found(monkeypatch):
@@ -532,7 +728,7 @@ def test_search_document_not_found(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/api/search",
-            json={"question": "What?", "document_id": "missing"},
+            json={"question": "What?", "document_id": MISSING_ID},
         )
 
     assert response.status_code == 404
@@ -548,7 +744,7 @@ def test_search_queued_document_is_rejected(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/api/search",
-            json={"question": "What?", "document_id": "doc-2"},
+            json={"question": "What?", "document_id": DOC_2_ID},
         )
 
     assert response.status_code == 409
@@ -561,7 +757,7 @@ def test_search_completed_document_returns_chunks(monkeypatch):
             text="first chunk",
             score=0.9,
             chunk_id="chunk-1",
-            document_id="doc-1",
+            document_id=DOC_1_ID,
             document_name="report.pdf",
             item_key="doc-1-report.pdf",
         ),
@@ -569,7 +765,7 @@ def test_search_completed_document_returns_chunks(monkeypatch):
             text="second chunk",
             score=0.8,
             chunk_id="chunk-2",
-            document_id="doc-1",
+            document_id=DOC_1_ID,
             document_name="report.pdf",
             item_key="doc-1-report.pdf",
         ),
@@ -585,14 +781,14 @@ def test_search_completed_document_returns_chunks(monkeypatch):
             "/api/search",
             json={
                 "question": " What is this? ",
-                "document_id": "doc-1",
+                "document_id": DOC_1_ID,
                 "top_k": 3,
             },
         )
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["document_id"] == "doc-1"
+    assert payload["document_id"] == DOC_1_ID
     assert payload["document_name"] == "report.pdf"
     assert payload["question"] == "What is this?"
     assert payload["total"] == 2
@@ -603,7 +799,7 @@ def test_search_completed_document_returns_chunks(monkeypatch):
     assert payload["chunks"][0]["id"] == "chunk-1"
     assert payload["chunks"][0]["score"] == 0.9
     assert "answer" not in payload
-    assert factory.search_calls == [("What is this?", "doc-1", 3)]
+    assert factory.search_calls == [("What is this?", DOC_1_ID, 3)]
 
 
 def test_search_requires_document_id(monkeypatch):
@@ -627,9 +823,9 @@ def test_search_requires_document_id(monkeypatch):
 @pytest.mark.parametrize(
     "body",
     [
-        {"question": "", "document_id": "doc-1"},
-        {"question": "What?", "document_id": "doc-1", "top_k": 0},
-        {"question": "What?", "document_id": "doc-1", "top_k": 51},
+        {"question": "", "document_id": DOC_1_ID},
+        {"question": "What?", "document_id": DOC_1_ID, "top_k": 0},
+        {"question": "What?", "document_id": DOC_1_ID, "top_k": 51},
     ],
 )
 def test_search_validates_question_and_top_k(monkeypatch, body):
@@ -649,7 +845,7 @@ def ask_chunks() -> list[SearchChunk]:
             text="Toán học giúp mô hình hóa vấn đề.",
             score=0.9,
             chunk_id="chunk-1",
-            document_id="doc-1",
+            document_id=DOC_1_ID,
             document_name="report.pdf",
             item_key="doc-1-report.pdf",
         ),
@@ -657,7 +853,7 @@ def ask_chunks() -> list[SearchChunk]:
             text="AI dùng xác suất và tối ưu hóa.",
             score=0.8,
             chunk_id="chunk-2",
-            document_id="doc-1",
+            document_id=DOC_1_ID,
             document_name="report.pdf",
             item_key="doc-1-report.pdf",
         ),
@@ -683,7 +879,7 @@ def test_ask_end_to_end_response_contract(monkeypatch):
             "/ask",
             json={
                 "question": question,
-                "document_id": "doc-1",
+                "document_id": DOC_1_ID,
                 "document_name": "legacy-name.pdf",
             },
         )
@@ -708,7 +904,7 @@ def test_ask_end_to_end_response_contract(monkeypatch):
 
     assert ai_factory.env_seen is env
     assert llm_factory.env_seen is env
-    assert ai_factory.search_calls == [(question, "doc-1", 5)]
+    assert ai_factory.search_calls == [(question, DOC_1_ID, 5)]
     assert len(llm_factory.calls) == 1
 
     messages = llm_factory.calls[0]
@@ -742,20 +938,20 @@ def test_ask_generalization_capacity_passage_reaches_generation(
                 "highlights the role of mathematics in AI. " + relevant
             ),
             score=0.51,
-            document_id="doc-1",
+            document_id=DOC_1_ID,
             document_name="The mathematics of AI Paper.pdf",
         ),
         SearchChunk(
             text="### Page 9 [13] Andreas Griewank and Andrea Walther. "
             "Evaluating derivatives. SIAM, 2008.",
             score=0.47,
-            document_id="doc-1",
+            document_id=DOC_1_ID,
         ),
         SearchChunk(
             text="# 546dae41 ## Metadata - PDFFormatVersion=1.4 - "
             "Producer=GPL Ghostscript",
             score=0.44,
-            document_id="doc-1",
+            document_id=DOC_1_ID,
         ),
     ]
     question = "What does the paper say about generalization capacity?"
@@ -771,11 +967,11 @@ def test_ask_generalization_capacity_passage_reaches_generation(
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": question, "document_id": "doc-1"},
+            json={"question": question, "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 200
-    assert ai_factory.search_calls == [(question, "doc-1", 5)]
+    assert ai_factory.search_calls == [(question, DOC_1_ID, 5)]
     assert len(llm_factory.calls) == 1
 
     messages = llm_factory.calls[0]
@@ -802,7 +998,7 @@ def test_ask_document_not_found(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "missing"},
+            json={"question": "What?", "document_id": MISSING_ID},
         )
 
     assert response.status_code == 404
@@ -821,7 +1017,7 @@ def test_ask_document_still_indexing(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-2"},
+            json={"question": "What?", "document_id": DOC_2_ID},
         )
 
     assert response.status_code == 409
@@ -847,7 +1043,7 @@ def test_ask_no_chunks_skips_openrouter(monkeypatch, chunks):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 200
@@ -872,7 +1068,7 @@ def test_ask_missing_ai_search_configuration(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 503
@@ -896,7 +1092,7 @@ def test_ask_missing_openrouter_configuration(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 503
@@ -918,7 +1114,7 @@ def test_ask_openrouter_timeout_maps_to_504(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 504
@@ -938,7 +1134,7 @@ def test_ask_openrouter_unavailable_maps_to_503(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 503
@@ -958,7 +1154,7 @@ def test_ask_empty_generation_maps_to_502(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 502
@@ -980,7 +1176,7 @@ def test_ask_openrouter_error_is_sanitized(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert response.status_code == 502
@@ -991,20 +1187,32 @@ def test_ask_openrouter_error_is_sanitized(monkeypatch):
     )
 
 
-def test_ask_document_id_isolation(monkeypatch):
+def test_ask_document_id_isolation(monkeypatch, registry):
     doc_2 = {
-        "document_id": "doc-2",
+        "document_id": DOC_2_ID,
         "document_name": "second.pdf",
         "chunk_count": 1,
         "status": "completed",
         "searchable": True,
     }
+    registry.records[DOC_2_ID] = DocumentRecord(
+        DOC_2_ID, USER_ID, "second.pdf", CREATED_AT, None
+    )
+    chunks = [
+        replace(
+            chunk,
+            document_id=DOC_2_ID,
+            document_name="second.pdf",
+            item_key=f"{DOC_2_ID}-document.pdf",
+        )
+        for chunk in ask_chunks()
+    ]
     ai_factory = FakeClientFactory(
         documents_result={
             "documents": [DOC_COMPLETED, doc_2],
             "total": 2,
         },
-        chunks_result=ask_chunks(),
+        chunks_result=chunks,
     )
     llm_factory = FakeOpenRouterFactory()
     monkeypatch.setattr(worker, "AISearchClient", ai_factory)
@@ -1013,11 +1221,11 @@ def test_ask_document_id_isolation(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-2"},
+            json={"question": "What?", "document_id": DOC_2_ID},
         )
 
     assert response.status_code == 200
-    assert ai_factory.search_calls == [("What?", "doc-2", 5)]
+    assert ai_factory.search_calls == [("What?", DOC_2_ID, 5)]
 
 
 @pytest.mark.parametrize(
@@ -1026,7 +1234,7 @@ def test_ask_document_id_isolation(monkeypatch):
         {"question": "What?"},
         {"question": "What?", "document_id": ""},
         {"question": "What?", "document_id": "   "},
-        {"question": "", "document_id": "doc-1"},
+        {"question": "", "document_id": DOC_1_ID},
     ],
 )
 def test_ask_validates_question_and_document_id(monkeypatch, body):
@@ -1053,11 +1261,11 @@ def test_upstream_errors_are_sanitized(monkeypatch):
     with make_client({}) as client:
         documents = client.get("/documents")
 
-    assert documents.status_code == 502
+    assert documents.status_code == 503
     assert TOKEN not in documents.text
     assert "raw upstream" not in documents.text
     assert documents.json()["detail"] == (
-        "Không thể lấy danh sách tài liệu từ Cloudflare AI Search."
+        "Không thể xác minh tài liệu trên Cloudflare AI Search."
     )
 
     factory = FakeClientFactory(
@@ -1068,7 +1276,7 @@ def test_upstream_errors_are_sanitized(monkeypatch):
     with make_client({}) as client:
         search = client.post(
             "/api/search",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
         )
 
     assert search.status_code == 502
@@ -1192,12 +1400,15 @@ def test_security_headers_on_success_static_and_errors():
         )
         cross_origin = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
             headers={"Origin": "https://evil.example"},
         )
         wrong_type = client.post(
             "/ask",
-            content='{"question":"What?","document_id":"doc-1"}',
+            content=(
+                '{"question":"What?",'
+                f'"document_id":"{DOC_1_ID}"}}'
+            ),
             headers={"Content-Type": "text/plain"},
         )
 
@@ -1225,7 +1436,7 @@ def test_cross_origin_post_is_rejected():
         ):
             response = client.post(
                 "/ask",
-                json={"question": "What?", "document_id": "doc-1"},
+                json={"question": "What?", "document_id": DOC_1_ID},
                 headers={"Origin": origin},
             )
             assert response.status_code == 403
@@ -1246,7 +1457,7 @@ def test_same_origin_post_is_allowed(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/ask",
-            json={"question": "What?", "document_id": "doc-1"},
+            json={"question": "What?", "document_id": DOC_1_ID},
             headers={"Origin": "http://testserver"},
         )
 
@@ -1259,7 +1470,10 @@ def test_json_content_type_is_required(path):
     with make_client({}) as client:
         response = client.post(
             path,
-            content='{"question":"What?","document_id":"doc-1"}',
+            content=(
+                '{"question":"What?",'
+                f'"document_id":"{DOC_1_ID}"}}'
+            ),
             headers={"Content-Type": "text/plain"},
         )
 
@@ -1278,7 +1492,10 @@ def test_json_content_type_with_charset_is_accepted(monkeypatch):
     with make_client({}) as client:
         response = client.post(
             "/api/search",
-            content='{"question":"What?","document_id":"doc-1"}',
+            content=(
+                '{"question":"What?",'
+                f'"document_id":"{DOC_1_ID}"}}'
+            ),
             headers={"Content-Type": "application/json; charset=utf-8"},
         )
 
@@ -1292,7 +1509,7 @@ def test_question_length_limit_is_4000(path):
             path,
             json={
                 "question": "x" * 4001,
-                "document_id": "doc-1",
+                "document_id": DOC_1_ID,
             },
         )
 
@@ -1319,7 +1536,11 @@ def test_unhandled_exception_is_generic(monkeypatch):
 
     monkeypatch.setattr(worker, "AISearchClient", ExplodingFactory())
     app = EnvMiddleware(worker.app, {})
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(
+        app,
+        headers={"Authorization": f"Bearer {ACCESS_TOKEN}"},
+        raise_server_exceptions=False,
+    ) as client:
         response = client.get("/documents")
 
     assert response.status_code == 500
@@ -1428,7 +1649,7 @@ def test_json_body_limit_counts_actual_bytes():
 @pytest.mark.parametrize("path", ["/ask", "/api/search"])
 def test_json_body_limit_via_http(path):
     body = json.dumps(
-        {"question": "x" * 40000, "document_id": "doc-1"}
+        {"question": "x" * 40000, "document_id": DOC_1_ID}
     )
 
     with make_client({}) as client:
@@ -1470,9 +1691,938 @@ def test_maximum_question_still_works_within_json_body_limit(monkeypatch):
             "/ask",
             json={
                 "question": "x" * 4000,
-                "document_id": "doc-1",
+                "document_id": DOC_1_ID,
             },
         )
 
     assert response.status_code == 200
     assert response.json()["answer"] == "Câu trả lời"
+
+
+# --- Task 1.2 ownership / revocation / partial failure tests ----------------
+
+
+def test_upload_ignores_forged_owner_and_document_ids(monkeypatch, registry):
+    factory = FakeClientFactory(upload_result=uploaded_item(status="queued"))
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    forged_document_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            data={
+                "owner_id": USER_B_ID,
+                "document_id": forged_document_id,
+            },
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == DOC_1_ID
+    assert response.json()["document_id"] != forged_document_id
+    assert registry.create_calls == ["report.pdf"]
+    assert registry.records[DOC_1_ID].owner_id == USER_ID
+    assert factory.upload_kwargs[0]["document_id"] == DOC_1_ID
+    assert factory.upload_kwargs[0]["item_key"] == (
+        f"{DOC_1_ID}-document.pdf"
+    )
+
+
+def test_upload_definite_rejection_revokes_without_lookup(
+    monkeypatch, registry
+):
+    secret_error = AISearchRejectedError(f"raw upstream {TOKEN}")
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(),
+        upload_error=secret_error,
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể tải tài liệu lên Cloudflare AI Search."
+    )
+    assert TOKEN not in response.text
+    assert "raw upstream" not in response.text
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert registry.revoke_calls == [(DOC_1_ID, USER_ID)]
+    assert factory.lookup_calls == []
+
+
+def test_upload_ambiguous_success_is_verified_by_exact_key(
+    monkeypatch, registry
+):
+    factory = FakeClientFactory(
+        upload_result=None,
+        upload_error=AISearchUnavailableError("timeout ambiguous"),
+        lookup_responses=[item_record(status="queued")],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == DOC_1_ID
+    assert response.json()["document_name"] == "report.pdf"
+    assert response.json()["status"] == "queued"
+    assert registry.records[DOC_1_ID].revoked_at is None
+    assert factory.lookup_calls == [f"{DOC_1_ID}-document.pdf"]
+
+
+def test_upload_ambiguous_missing_after_retries_revokes(
+    monkeypatch, registry
+):
+    factory = FakeClientFactory(
+        upload_result=None,
+        upload_error=AISearchUnavailableError("connection lost"),
+        lookup_responses=[None],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert len(factory.lookup_calls) == 3
+
+
+def test_upload_accepted_read_after_write_retry_succeeds(
+    monkeypatch, registry
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[None, item_record(status="queued")],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert registry.records[DOC_1_ID].revoked_at is None
+    assert len(factory.lookup_calls) == 2
+
+
+def test_upload_missing_after_accepted_retries_revokes(
+    monkeypatch, registry
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[None],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert len(factory.lookup_calls) == 3
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+def test_upload_lookup_mismatch_and_unavailable_revoke(
+    monkeypatch, registry
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[item_record(document_name="other.pdf")],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    with make_client({}) as client:
+        mismatch = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+    assert mismatch.status_code == 502
+    assert len(factory.lookup_calls) == 1
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+    registry.records[DOC_1_ID] = DocumentRecord(
+        DOC_1_ID, USER_ID, "report.pdf", CREATED_AT, None
+    )
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[AISearchError("beta unavailable secret=" + TOKEN)],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    with make_client({}) as client:
+        unavailable = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"] == (
+        "Không thể xác minh tài liệu trên Cloudflare AI Search."
+    )
+    assert len(factory.lookup_calls) == 3
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert TOKEN not in unavailable.text
+
+
+def test_upload_ambiguous_lookup_warning_revokes(monkeypatch, registry):
+    warning = UploadWarning(
+        code="custom_metadata_field_not_filterable",
+        field="document_id",
+        affects_document_id=True,
+    )
+    factory = FakeClientFactory(
+        upload_result=None,
+        upload_error=AISearchUnavailableError("timeout"),
+        lookup_responses=[item_record(status="completed", warnings=[warning])],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+    assert response.status_code == 502
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+@pytest.mark.parametrize("status", ["error", "skipped", "outdated"])
+def test_terminal_upload_status_revokes_and_never_returns_success(
+    monkeypatch, registry, status
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status=status),
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Cloudflare AI Search không thể lập chỉ mục tài liệu."
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert factory.lookup_calls == []
+
+
+def test_ambiguous_verified_terminal_item_revokes(monkeypatch, registry):
+    factory = FakeClientFactory(
+        upload_result=None,
+        upload_error=AISearchUnavailableError("timeout"),
+        lookup_responses=[item_record(status="outdated")],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Cloudflare AI Search không thể lập chỉ mục tài liệu."
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+@pytest.mark.parametrize("status", ["error", "skipped", "outdated"])
+def test_terminal_active_item_cannot_be_searched_or_chatted(
+    monkeypatch, registry, status
+):
+    terminal = ItemRecord(
+        id="item-1",
+        key=f"{DOC_1_ID}-document.pdf",
+        status=status,
+        chunks_count=0,
+        metadata={
+            "document_id": DOC_1_ID,
+            "document_name": "report.pdf",
+        },
+    )
+    factory = FakeClientFactory(
+        upload_result=None,
+        lookup_responses=[terminal],
+        chunks_result=ask_chunks(),
+    )
+    llm_factory = FakeOpenRouterFactory()
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    monkeypatch.setattr(worker, "OpenRouterClient", llm_factory)
+    with make_client({}) as client:
+        search = client.post(
+            "/api/search",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+        ask = client.post(
+            "/ask",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+    assert search.status_code == 409
+    assert ask.status_code == 409
+    assert factory.search_calls == []
+    assert llm_factory.calls == []
+
+
+def test_upload_ambiguous_revoke_patch_reads_back_confirmation(
+    monkeypatch, registry
+):
+    registry.revoke_apply_then_raise_once = True
+    factory = FakeClientFactory(
+        upload_result=None,
+        upload_error=AISearchUnavailableError("connection lost"),
+        lookup_responses=[None],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert len(registry.revoke_calls) == 1
+    assert (DOC_1_ID, USER_ID, True) in registry.get_calls
+
+
+def test_upload_revoke_failure_returns_error_never_success(
+    monkeypatch, registry
+):
+    registry.revoke_error = DocumentRegistryUnavailableError(
+        "registry_revoke_unavailable"
+    )
+    factory = FakeClientFactory(
+        upload_result=None,
+        upload_error=AISearchRejectedError("definite rejection"),
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Không thể xác nhận trạng thái thu hồi tài liệu."
+    )
+    assert registry.records[DOC_1_ID].revoked_at is None
+    assert (DOC_1_ID, USER_ID, True) in registry.get_calls
+
+
+def test_upload_verification_lookup_failure_revokes_and_returns_503(
+    monkeypatch, registry
+):
+    secret_error = AISearchError("beta lookup unavailable secret=" + TOKEN)
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(),
+        documents_error=secret_error,
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu trên Cloudflare AI Search."
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert TOKEN not in response.text
+    assert "beta lookup" not in response.text
+
+
+def test_upload_metadata_mismatch_revokes(monkeypatch, registry):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(
+            status="completed",
+            document_name="different.pdf",
+        )
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+def test_upload_missing_ai_configuration_revokes_reserved_row(registry):
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 503
+    assert "AI Search" in response.json()["detail"]
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+class MockTransportAISearchFactory:
+    def __init__(self, handler):
+        self.handler = handler
+        self.http_clients: list[httpx.AsyncClient] = []
+
+    def from_env(self, env, **kwargs):
+        config = AISearchConfig(
+            account_id=ACCOUNT_ID,
+            api_token=TOKEN,
+            instance=INSTANCE,
+            base_url=BASE_URL,
+        )
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.handler)
+        )
+        self.http_clients.append(http_client)
+        return RealAISearchClient(config, http_client=http_client)
+
+
+def close_mock_http_clients(factory):
+    async def close_all():
+        for http_client in factory.http_clients:
+            await http_client.aclose()
+
+    asyncio.run(close_all())
+
+
+def make_upload_transport_handler(failure, *, lookup_items):
+    calls = {"posts": 0, "gets": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            calls["posts"] += 1
+            if failure == "timeout":
+                raise httpx.ReadTimeout("synthetic upload timeout", request=request)
+            if failure == "success_false":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": False,
+                        "errors": [{"message": "validation rejected"}],
+                    },
+                )
+            return httpx.Response(
+                int(failure),
+                json={
+                    "success": False,
+                    "errors": [{"message": "upstream unavailable"}],
+                },
+            )
+        if request.method == "GET":
+            calls["gets"].append(request)
+            params = request.url.params
+            key = params.get("key")
+            assert params.get("source") == "builtin"
+            matched = [
+                item
+                for item in lookup_items
+                if key is not None and item.get("key") == key
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "result": matched,
+                    "result_info": {
+                        "page": 1,
+                        "per_page": 50,
+                        "total_count": len(matched),
+                        "count": len(matched),
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    return handler, calls
+
+
+def mock_ai_item_payload(
+    document_id: str = DOC_1_ID,
+    document_name: str = "report.pdf",
+) -> dict:
+    return {
+        "id": "item-1",
+        "key": f"{document_id}-document.pdf",
+        "status": "queued",
+        "chunks_count": 0,
+        "metadata": {
+            "document_id": document_id,
+            "document_name": document_name,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("408", id="http-408"),
+        pytest.param("429", id="http-429"),
+        pytest.param("503", id="http-5xx"),
+        pytest.param("timeout", id="read-timeout"),
+    ],
+)
+def test_real_ai_client_ambiguous_upload_resolves_then_revokes(
+    monkeypatch, registry, failure
+):
+    handler, calls = make_upload_transport_handler(
+        failure, lookup_items=[]
+    )
+    factory = MockTransportAISearchFactory(handler)
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    try:
+        with make_client({}) as client:
+            response = client.post(
+                "/upload-pdf",
+                files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+            )
+    finally:
+        close_mock_http_clients(factory)
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert calls["posts"] == 1
+    assert len(calls["gets"]) == 3
+    assert all(
+        request.url.params.get("key") == f"{DOC_1_ID}-document.pdf"
+        for request in calls["gets"]
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("408", id="http-408"),
+        pytest.param("429", id="http-429"),
+        pytest.param("503", id="http-5xx"),
+        pytest.param("timeout", id="read-timeout"),
+    ],
+)
+def test_real_ai_client_ambiguous_upload_verified_does_not_revoke(
+    monkeypatch, registry, failure
+):
+    handler, calls = make_upload_transport_handler(
+        failure, lookup_items=[mock_ai_item_payload()]
+    )
+    factory = MockTransportAISearchFactory(handler)
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    try:
+        with make_client({}) as client:
+            response = client.post(
+                "/upload-pdf",
+                files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+            )
+    finally:
+        close_mock_http_clients(factory)
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == DOC_1_ID
+    assert calls["posts"] == 1
+    assert len(calls["gets"]) == 1
+    assert calls["gets"][0].url.params.get("key") == (
+        f"{DOC_1_ID}-document.pdf"
+    )
+    assert registry.records[DOC_1_ID].revoked_at is None
+
+
+def test_real_ai_client_success_false_is_definite_rejection(
+    monkeypatch, registry
+):
+    handler, calls = make_upload_transport_handler(
+        "success_false", lookup_items=[mock_ai_item_payload()]
+    )
+    factory = MockTransportAISearchFactory(handler)
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+    try:
+        with make_client({}) as client:
+            response = client.post(
+                "/upload-pdf",
+                files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+            )
+    finally:
+        close_mock_http_clients(factory)
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể tải tài liệu lên Cloudflare AI Search."
+    )
+    assert calls["posts"] == 1
+    assert calls["gets"] == []
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+def test_two_user_ownership_isolation(monkeypatch, registry):
+    async def two_user_authenticate(authorization, env, *, now=None):
+        if isinstance(authorization, str) and authorization.endswith(
+            ACCESS_TOKEN_B
+        ):
+            return SimpleNamespace(subject=USER_B_ID)
+        return SimpleNamespace(subject=USER_ID)
+
+    monkeypatch.setattr(worker, "authenticate_request", two_user_authenticate)
+    registry.records[DOC_2_ID] = DocumentRecord(
+        DOC_2_ID, USER_B_ID, "queued.pdf", CREATED_AT, None
+    )
+    third = {
+        "document_id": DOC_3_ID,
+        "document_name": "document.pdf",
+        "chunk_count": 1,
+        "status": "completed",
+        "searchable": True,
+    }
+    ai_factory = FakeClientFactory(
+        documents_result={
+            "documents": [DOC_COMPLETED, DOC_QUEUED, third],
+            "total": 3,
+        },
+        chunks_result=ask_chunks(),
+    )
+    llm_factory = FakeOpenRouterFactory()
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
+    monkeypatch.setattr(worker, "OpenRouterClient", llm_factory)
+
+    with make_client({}) as client:
+        a_docs = client.get("/documents")
+        a_search_b = client.post(
+            "/api/search",
+            json={
+                "question": "What?",
+                "document_id": DOC_2_ID,
+                "owner_id": USER_B_ID,
+            },
+        )
+        a_ask_b = client.post(
+            "/ask",
+            json={
+                "question": "What?",
+                "document_id": DOC_2_ID,
+                "owner_id": USER_B_ID,
+            },
+        )
+        b_docs = client.get(
+            "/documents",
+            headers={"Authorization": f"Bearer {ACCESS_TOKEN_B}"},
+        )
+        b_search_a = client.post(
+            "/api/search",
+            headers={"Authorization": f"Bearer {ACCESS_TOKEN_B}"},
+            json={
+                "question": "What?",
+                "document_id": DOC_1_ID,
+                "owner_id": USER_ID,
+            },
+        )
+
+    assert a_docs.status_code == 200
+    assert {
+        doc["document_id"] for doc in a_docs.json()["documents"]
+    } == {DOC_1_ID, DOC_3_ID}
+    assert a_search_b.status_code == 404
+    assert a_ask_b.status_code == 404
+    assert b_docs.status_code == 200
+    assert [doc["document_id"] for doc in b_docs.json()["documents"]] == [
+        DOC_2_ID
+    ]
+    assert b_search_a.status_code == 404
+    assert ai_factory.search_calls == []
+    assert llm_factory.calls == []
+
+
+def test_user_b_upload_creates_b_owned_row(monkeypatch, registry):
+    async def b_authenticate(authorization, env, *, now=None):
+        return SimpleNamespace(subject=USER_B_ID)
+
+    monkeypatch.setattr(worker, "authenticate_request", b_authenticate)
+    new_id = "55555555-5555-4555-8555-555555555555"
+    registry.create_document_id = new_id
+    registry.create_owner_id = USER_B_ID
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(
+            status="queued",
+            document_id=new_id,
+            document_name="b.pdf",
+        )
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("b.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == new_id
+    assert registry.records[new_id].owner_id == USER_B_ID
+    assert factory.upload_kwargs[0]["document_id"] == new_id
+    assert factory.upload_kwargs[0]["item_key"] == f"{new_id}-document.pdf"
+
+
+def test_revoked_rows_are_excluded_from_list_search_and_ask(
+    monkeypatch, registry
+):
+    registry.records[DOC_1_ID] = replace(
+        registry.records[DOC_1_ID], revoked_at=REVOKED_AT
+    )
+    ai_factory = FakeClientFactory(
+        documents_result={"documents": [DOC_COMPLETED, DOC_QUEUED], "total": 2},
+        chunks_result=ask_chunks(),
+    )
+    llm_factory = FakeOpenRouterFactory()
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
+    monkeypatch.setattr(worker, "OpenRouterClient", llm_factory)
+
+    with make_client({}) as client:
+        docs = client.get("/documents")
+        search = client.post(
+            "/api/search",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+        ask = client.post(
+            "/ask",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+
+    assert docs.status_code == 200
+    assert DOC_1_ID not in {
+        doc["document_id"] for doc in docs.json()["documents"]
+    }
+    assert search.status_code == 404
+    assert ask.status_code == 404
+    assert f"{DOC_1_ID}-document.pdf" not in ai_factory.lookup_calls
+    assert ai_factory.search_calls == []
+    assert llm_factory.calls == []
+
+
+def test_legacy_unregistered_documents_are_not_visible_or_accessible(
+    monkeypatch, registry
+):
+    legacy = {
+        "document_id": LEGACY_ID,
+        "document_name": "legacy.pdf",
+        "chunk_count": 2,
+        "status": "completed",
+        "searchable": True,
+    }
+    third = {
+        "document_id": DOC_3_ID,
+        "document_name": "document.pdf",
+        "chunk_count": 1,
+        "status": "completed",
+        "searchable": True,
+    }
+    ai_factory = FakeClientFactory(
+        documents_result={
+            "documents": [DOC_COMPLETED, DOC_QUEUED, third, legacy],
+            "total": 4,
+        },
+        chunks_result=ask_chunks(),
+    )
+    llm_factory = FakeOpenRouterFactory()
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
+    monkeypatch.setattr(worker, "OpenRouterClient", llm_factory)
+
+    with make_client({}) as client:
+        docs = client.get("/documents")
+        search = client.post(
+            "/api/search",
+            json={"question": "What?", "document_id": LEGACY_ID},
+        )
+        ask = client.post(
+            "/ask",
+            json={"question": "What?", "document_id": LEGACY_ID},
+        )
+
+    assert docs.status_code == 200
+    assert LEGACY_ID not in {
+        doc["document_id"] for doc in docs.json()["documents"]
+    }
+    assert {doc["document_id"] for doc in docs.json()["documents"]} == {
+        DOC_1_ID,
+        DOC_2_ID,
+        DOC_3_ID,
+    }
+    assert search.status_code == 404
+    assert ask.status_code == 404
+    assert ai_factory.lookup_calls == [
+        f"{DOC_1_ID}-document.pdf",
+        f"{DOC_2_ID}-document.pdf",
+        f"{DOC_3_ID}-document.pdf",
+    ]
+    assert ai_factory.search_calls == []
+    assert llm_factory.calls == []
+
+
+def test_documents_route_is_bounded_and_returns_next_page(
+    monkeypatch, registry
+):
+    registry.records = {}
+    ai_docs = []
+    for index in range(51):
+        doc_id = str(uuid.UUID(int=1000 + index))
+        registry.records[doc_id] = DocumentRecord(
+            doc_id, USER_ID, "document.pdf", CREATED_AT, None
+        )
+        ai_docs.append(
+            {
+                "document_id": doc_id,
+                "document_name": "document.pdf",
+                "chunk_count": 1,
+                "status": "completed",
+                "searchable": True,
+            }
+        )
+    ai_factory = FakeClientFactory(
+        documents_result={"documents": ai_docs, "total": 51}
+    )
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
+
+    with make_client({}) as client:
+        page1 = client.get("/documents")
+        lookups_after_page1 = len(ai_factory.lookup_calls)
+        page2 = client.get("/documents?page=2")
+        too_large = client.get("/documents?page_size=51")
+        bad_page = client.get("/documents?page=0")
+
+    assert page1.status_code == 200
+    body1 = page1.json()
+    assert len(body1["documents"]) == 50
+    assert body1["total"] == 50
+    assert body1["pagination"] == {
+        "page": 1,
+        "page_size": 50,
+        "has_more": True,
+        "next_page": 2,
+    }
+    assert lookups_after_page1 == 50
+
+    assert page2.status_code == 200
+    body2 = page2.json()
+    assert len(body2["documents"]) == 1
+    assert body2["total"] == 1
+    assert body2["pagination"] == {
+        "page": 2,
+        "page_size": 50,
+        "has_more": False,
+        "next_page": None,
+    }
+    assert len(ai_factory.lookup_calls) == 51
+    assert too_large.status_code == 422
+    assert bad_page.status_code == 422
+
+
+def test_metadata_mismatch_excluded_and_blocks_search(monkeypatch, registry):
+    mismatched = {
+        "document_id": DOC_1_ID,
+        "document_name": "other.pdf",
+        "chunk_count": 1,
+        "status": "completed",
+        "searchable": True,
+    }
+    ai_factory = FakeClientFactory(
+        documents_result={"documents": [mismatched], "total": 1},
+        chunks_result=ask_chunks(),
+    )
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
+
+    with make_client({}) as client:
+        docs = client.get("/documents")
+        search = client.post(
+            "/api/search",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+
+    assert docs.status_code == 200
+    assert docs.json()["documents"] == []
+    assert docs.json()["total"] == 0
+    assert docs.json()["pagination"] == {
+        "page": 1,
+        "page_size": 50,
+        "has_more": False,
+        "next_page": None,
+    }
+    assert search.status_code == 404
+    assert ai_factory.search_calls == []
+
+
+def test_cross_document_chunks_are_rejected_for_search_and_ask(monkeypatch):
+    chunks = [
+        SearchChunk(
+            text="allowed chunk",
+            chunk_id="chunk-1",
+            document_id=DOC_1_ID,
+            document_name="report.pdf",
+            item_key=f"{DOC_1_ID}-document.pdf",
+        ),
+        SearchChunk(
+            text="cross-user secret chunk",
+            chunk_id="chunk-other",
+            document_id=DOC_2_ID,
+            document_name="queued.pdf",
+            item_key=f"{DOC_2_ID}-document.pdf",
+        ),
+    ]
+    ai_factory = FakeClientFactory(
+        documents_result={"documents": [DOC_COMPLETED], "total": 1},
+        chunks_result=chunks,
+    )
+    llm_factory = FakeOpenRouterFactory()
+    monkeypatch.setattr(worker, "AISearchClient", ai_factory)
+    monkeypatch.setattr(worker, "OpenRouterClient", llm_factory)
+
+    with make_client({}) as client:
+        search = client.post(
+            "/api/search",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+        ask = client.post(
+            "/ask",
+            json={"question": "What?", "document_id": DOC_1_ID},
+        )
+
+    assert search.status_code == 200
+    assert search.json()["total"] == 1
+    assert [chunk["text"] for chunk in search.json()["chunks"]] == [
+        "allowed chunk"
+    ]
+    assert "cross-user secret chunk" not in search.text
+    assert ask.status_code == 200
+    assert len(llm_factory.calls) == 1
+    messages_text = json.dumps(llm_factory.calls[0])
+    assert "allowed chunk" in messages_text
+    assert "cross-user secret chunk" not in messages_text

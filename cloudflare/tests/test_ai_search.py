@@ -16,6 +16,8 @@ from ai_search import (  # noqa: E402
     AISearchConfig,
     AISearchConfigError,
     AISearchError,
+    AISearchRejectedError,
+    AISearchUnavailableError,
     MAX_PDF_SIZE,
     PDFValidationError,
     build_item_key,
@@ -817,6 +819,60 @@ def test_network_error_is_safe():
     assert TOKEN not in str(error)
 
 
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [
+        (400, AISearchRejectedError),
+        (408, AISearchUnavailableError),
+        (409, AISearchRejectedError),
+        (429, AISearchUnavailableError),
+        (500, AISearchUnavailableError),
+        (503, AISearchUnavailableError),
+    ],
+)
+def test_http_error_status_classification(status, error_type):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"success": False, "errors": []})
+
+    async def action(client: AISearchClient):
+        with pytest.raises(error_type):
+            await client.search_chunks("question", str(uuid.uuid4()))
+
+    run_with_client(handler, action)
+
+
+def test_transport_and_success_false_classification():
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("synthetic", request=request)
+
+    async def timeout_action(client: AISearchClient):
+        with pytest.raises(AISearchUnavailableError):
+            await client.search_chunks("question", str(uuid.uuid4()))
+
+    run_with_client(timeout_handler, timeout_action)
+
+    def connect_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("synthetic", request=request)
+
+    async def connect_action(client: AISearchClient):
+        with pytest.raises(AISearchUnavailableError):
+            await client.search_chunks("question", str(uuid.uuid4()))
+
+    run_with_client(connect_handler, connect_action)
+
+    def success_false_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": False, "errors": [{"message": "invalid"}]},
+        )
+
+    async def rejected_action(client: AISearchClient):
+        with pytest.raises(AISearchRejectedError):
+            await client.search_chunks("question", str(uuid.uuid4()))
+
+    run_with_client(success_false_handler, rejected_action)
+
+
 def test_missing_configuration_is_reported_without_secrets():
     with pytest.raises(AISearchConfigError) as exc_info:
         AISearchConfig.from_env({})
@@ -908,3 +964,178 @@ def test_filename_sanitization_and_key_length():
     assert build_item_key(document_id, "same.pdf") == (
         f"{document_id}-same.pdf"
     )
+
+
+def test_upload_accepts_preallocated_document_id_and_registry_key():
+    document_id = "11111111-1111-4111-8111-111111111111"
+    expected_key = f"{document_id}-document.pdf"
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        parts = parse_multipart(request)
+        filename, _ = parts["file"]
+        metadata = json.loads(parts["metadata"][1].decode("utf-8"))
+        seen["filename"] = filename
+        seen["metadata"] = metadata
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "id": "item-1",
+                    "key": filename,
+                    "status": "queued",
+                    "chunks_count": 0,
+                    "metadata": metadata,
+                },
+            },
+        )
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id=document_id,
+            item_key=expected_key,
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.document_id == document_id
+    assert result.key == expected_key
+    assert result.document_name == "report.pdf"
+    assert seen["filename"] == expected_key
+    assert seen["metadata"] == {
+        "document_id": document_id,
+        "document_name": "report.pdf",
+    }
+
+
+def test_upload_rejects_mismatched_preallocated_key_and_bad_document_id():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(500)
+
+    async def action(client: AISearchClient):
+        document_id = "11111111-1111-4111-8111-111111111111"
+        with pytest.raises(AISearchError):
+            await client.upload_item(
+                "report.pdf",
+                PDF_BYTES,
+                document_id=document_id,
+                item_key=f"{document_id}-report.pdf",
+            )
+        with pytest.raises(AISearchError):
+            await client.upload_item(
+                "report.pdf",
+                PDF_BYTES,
+                document_id="not-a-uuid",
+            )
+
+    run_with_client(handler, action)
+    assert calls == []
+
+
+def test_find_item_by_key_uses_exact_beta_filter_without_unbounded_fallback():
+    document_id = "11111111-1111-4111-8111-111111111111"
+    key = f"{document_id}-document.pdf"
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.method == "GET"
+        assert request.url.path == ITEMS_PATH
+        params = dict(request.url.params)
+        assert params["key"] == key
+        assert params["source"] == "builtin"
+        assert params["page"] == "1"
+        assert params["per_page"] == "50"
+        return httpx.Response(
+            200,
+            json=list_payload(
+                [item_payload(document_id, "completed", 2, "document.pdf")],
+                page=1,
+                per_page=50,
+                total_count=1,
+            ),
+        )
+
+    result = run_with_client(handler, lambda client: client.find_item_by_key(key))
+    assert result is not None
+    assert result.key == key
+    assert result.document_id == document_id
+    assert len(seen) == 1
+
+
+def test_find_item_by_key_filters_non_exact_or_ambiguous_results():
+    document_id = "11111111-1111-4111-8111-111111111111"
+    key = f"{document_id}-document.pdf"
+
+    def other_key_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=list_payload(
+                [item_payload("22222222-2222-4222-8222-222222222222", "completed", 1)],
+                page=1,
+                per_page=50,
+                total_count=1,
+            ),
+        )
+
+    assert (
+        run_with_client(
+            other_key_handler, lambda client: client.find_item_by_key(key)
+        )
+        is None
+    )
+
+    def duplicate_handler(request: httpx.Request) -> httpx.Response:
+        item = item_payload(document_id, "completed", 1, "document.pdf")
+        return httpx.Response(
+            200,
+            json=list_payload(
+                [item, {**item, "id": "item-2"}],
+                page=1,
+                per_page=50,
+                total_count=2,
+            ),
+        )
+
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchError):
+            await client.find_item_by_key(key)
+
+    run_with_client(duplicate_handler, action)
+
+
+def test_find_item_by_key_beta_failure_is_unavailable_without_fallback():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(503, json={"success": False, "errors": [{"message": "unavailable"}]})
+
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchError):
+            await client.find_item_by_key("11111111-1111-4111-8111-111111111111-document.pdf")
+
+    run_with_client(handler, action)
+    assert len(calls) == 1
+
+
+def test_find_item_by_key_returns_none_when_empty():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json=list_payload([], page=1, per_page=50, total_count=0),
+        )
+
+    key = "11111111-1111-4111-8111-111111111111-document.pdf"
+    assert run_with_client(handler, lambda client: client.find_item_by_key(key)) is None
+    assert len(calls) == 1

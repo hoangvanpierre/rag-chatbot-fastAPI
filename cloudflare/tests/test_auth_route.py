@@ -327,19 +327,82 @@ def test_auth_me_rejects_post():
     assert response.status_code == 405
 
 
-def test_existing_endpoints_stay_unauthenticated(monkeypatch):
-    """Chưa áp dụng xác thực cho RAG: thiếu token vẫn vào handler cũ."""
+PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n"
+DOC_ID = "11111111-1111-4111-8111-111111111111"
+PROTECTED_ENV = {
+    "SUPABASE_URL": "https://poc-project.supabase.co",
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test_public_key_1234567890",
+}
 
-    with make_client({}) as client:
-        health = client.get("/api/health")
-        search = client.post(
-            "/api/search",
-            json={"question": "What?", "document_id": "doc-1"},
+
+def _protected_request(client, path, method):
+    if method == "GET":
+        return client.get(path)
+    if path == "/upload-pdf":
+        return client.post(
+            path,
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
         )
-        documents = client.get("/documents")
+    return client.post(
+        path,
+        json={"question": "What?", "document_id": DOC_ID},
+    )
 
-    assert health.status_code == 200
-    assert search.status_code == 503
-    assert "AI Search" in search.json()["detail"]
-    assert documents.status_code == 503
-    assert "AI Search" in documents.json()["detail"]
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/upload-pdf"),
+        ("GET", "/documents"),
+        ("POST", "/api/search"),
+        ("POST", "/ask"),
+    ],
+)
+@pytest.mark.parametrize(
+    "authorization",
+    [None, "Bearer not-a-jwt"],
+)
+def test_rag_endpoints_require_valid_jwt_without_downstream_calls(
+    monkeypatch, method, path, authorization
+):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("registry/AI Search must not be called")
+
+    monkeypatch.setattr(worker.DocumentRegistryClient, "from_env", forbidden)
+    monkeypatch.setattr(worker.AISearchClient, "from_env", forbidden)
+    headers = {}
+    if authorization is not None:
+        headers["Authorization"] = authorization
+
+    with make_client(PROTECTED_ENV) as client:
+        if method == "GET":
+            response = client.get(path, headers=headers)
+        elif path == "/upload-pdf":
+            response = client.post(
+                path,
+                headers=headers,
+                files={
+                    "file": ("report.pdf", PDF_BYTES, "application/pdf")
+                },
+            )
+        else:
+            response = client.post(
+                path,
+                headers=headers,
+                json={"question": "What?", "document_id": DOC_ID},
+            )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.json() == {
+        "detail": "Access token không hợp lệ hoặc đã hết hạn."
+    }
+    assert_security_headers(response)
+
+
+def test_health_and_static_remain_open():
+    with make_client({}) as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"

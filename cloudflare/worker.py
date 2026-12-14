@@ -6,9 +6,12 @@ trong các adapter `ai_search.py` / `openrouter.py`; Worker chỉ kiểm tra req
 và ánh xạ lỗi sang HTTP an toàn.
 """
 
+import asyncio
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
 import time
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from workers import asgi
@@ -19,6 +22,7 @@ from ai_search import (
     AISearchConfig,
     AISearchConfigError,
     AISearchError,
+    AISearchRejectedError,
     PDFValidationError,
     UploadedItem,
     validate_pdf,
@@ -32,11 +36,27 @@ from openrouter import (
     OpenRouterUnavailableError,
     build_rag_messages,
 )
+from document_names import (
+    build_registry_item_key,
+    canonical_document_name,
+)
 from supabase_auth import (
     AuthConfigError,
     AuthUnavailableError,
     InvalidTokenError,
     authenticate_request,
+    extract_bearer_token,
+)
+from supabase_documents import (
+    DEFAULT_DOCUMENTS_PAGE_SIZE,
+    MAX_DOCUMENTS_PAGE_SIZE,
+    DocumentRegistryClient,
+    DocumentRegistryConfigError,
+    DocumentRegistryError,
+    DocumentRegistryForbiddenError,
+    DocumentRegistryUnauthorizedError,
+    DocumentRegistryUnavailableError,
+    DocumentRegistryValidationError,
 )
 
 app = FastAPI(title="RAG Chatbot Cloudflare Prototype", debug=False)
@@ -305,6 +325,274 @@ def _worker_env(request: Request):
     return env
 
 
+_INVALID_TOKEN_DETAIL = "Access token không hợp lệ hoặc đã hết hạn."
+_MISSING_DOCUMENT_DETAIL = (
+    "Không tìm thấy tài liệu với document_id đã cung cấp."
+)
+_TERMINAL_AI_SEARCH_STATUSES = frozenset({"error", "skipped", "outdated"})
+_UPLOAD_VERIFY_MAX_ATTEMPTS = 3
+_UPLOAD_VERIFY_RETRY_DELAY_SECONDS = 0.05
+_UPLOAD_VERIFICATION_DETAIL = (
+    "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+)
+_TERMINAL_INDEXING_DETAIL = (
+    "Cloudflare AI Search không thể lập chỉ mục tài liệu."
+)
+
+
+def _invalid_token_http() -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail=_INVALID_TOKEN_DETAIL,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _missing_document_http() -> HTTPException:
+    return HTTPException(status_code=404, detail=_MISSING_DOCUMENT_DETAIL)
+
+
+async def _authenticated_request(
+    request: Request,
+    env: object,
+) -> tuple[object, str]:
+    authorization = _header_value(request.scope, b"authorization")
+    try:
+        identity = await authenticate_request(authorization, env)
+    except AuthConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Xác thực chưa được cấu hình trên Worker.",
+        ) from exc
+    except AuthUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Dịch vụ xác thực hiện không khả dụng.",
+        ) from exc
+    except InvalidTokenError as exc:
+        raise _invalid_token_http() from exc
+    try:
+        token = extract_bearer_token(authorization)
+    except InvalidTokenError as exc:
+        raise _invalid_token_http() from exc
+    return identity, token
+
+
+@asynccontextmanager
+async def _registry_session(env: object):
+    try:
+        async with DocumentRegistryClient.from_env(env) as registry:
+            yield registry
+    except DocumentRegistryConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Kho tài liệu chưa được cấu hình trên Worker.",
+        ) from exc
+    except DocumentRegistryUnauthorizedError as exc:
+        raise _invalid_token_http() from exc
+    except DocumentRegistryForbiddenError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Không có quyền truy cập tài liệu.",
+        ) from exc
+    except DocumentRegistryValidationError as exc:
+        raise _missing_document_http() from exc
+    except DocumentRegistryUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Dịch vụ kho tài liệu hiện không khả dụng.",
+        ) from exc
+    except DocumentRegistryError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Không thể truy cập kho tài liệu.",
+        ) from exc
+
+
+def _same_owner(left: object, right: object) -> bool:
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and bool(left.strip())
+        and left.strip().lower() == right.strip().lower()
+    )
+
+
+def _ensure_owned_record(record, identity: object) -> None:
+    if (
+        not _same_owner(record.owner_id, getattr(identity, "subject", None))
+        or record.revoked_at is not None
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Dữ liệu kho tài liệu không hợp lệ.",
+        )
+
+
+async def _get_active_owned_record(
+    registry,
+    access_token: str,
+    identity: object,
+    document_id: str,
+):
+    record = await registry.get_owned_document(
+        access_token,
+        document_id,
+        owner_id=identity.subject,
+    )
+    if record is None:
+        return None
+    if not _same_owner(record.owner_id, identity.subject):
+        raise HTTPException(
+            status_code=502,
+            detail="Dữ liệu kho tài liệu không hợp lệ.",
+        )
+    if record.revoked_at is not None:
+        return None
+    return record
+
+
+def _is_terminal_ai_search_status(status: object) -> bool:
+    return str(status or "").strip().lower() in _TERMINAL_AI_SEARCH_STATUSES
+
+
+def _item_metadata_matches(item, record) -> bool:
+    metadata = item.metadata if isinstance(item.metadata, Mapping) else {}
+    return (
+        item.key == build_registry_item_key(record.document_id)
+        and metadata.get("document_id") == record.document_id
+        and metadata.get("document_name") == record.document_name
+    )
+
+
+def _item_filterable(item) -> bool:
+    return getattr(item, "document_id_filterable", True) is not False
+
+
+async def _inspect_verified_item(ai_client, record):
+    expected_key = build_registry_item_key(record.document_id)
+    try:
+        item = await ai_client.find_item_by_key(expected_key)
+    except AISearchError as exc:
+        return None, "unavailable", exc
+    if item is None:
+        return None, "missing", None
+    if not _item_metadata_matches(item, record) or not _item_filterable(item):
+        return None, "mismatch", None
+    return item, "ok", None
+
+
+async def _resolve_verified_item(ai_client, record):
+    """Tra cứu chính xác item theo key deterministic; không list toàn bộ."""
+    item, state, exc = await _inspect_verified_item(ai_client, record)
+    if state == "unavailable":
+        raise HTTPException(
+            status_code=503,
+            detail="Không thể xác minh tài liệu trên Cloudflare AI Search.",
+        ) from exc
+    if state != "ok":
+        return None
+    return item
+
+
+async def _resolve_upload_item(ai_client, record):
+    """Tra cứu sau upload/outcome mơ hồ với retry nhỏ, có giới hạn."""
+    last_error: Exception | None = None
+    for attempt in range(_UPLOAD_VERIFY_MAX_ATTEMPTS):
+        item, state, exc = await _inspect_verified_item(ai_client, record)
+        if state == "ok":
+            return item
+        if state == "mismatch":
+            return None
+        last_error = exc
+        if attempt < _UPLOAD_VERIFY_MAX_ATTEMPTS - 1:
+            await asyncio.sleep(_UPLOAD_VERIFY_RETRY_DELAY_SECONDS)
+    if last_error is not None:
+        raise HTTPException(
+            status_code=503,
+            detail="Không thể xác minh tài liệu trên Cloudflare AI Search.",
+        ) from last_error
+    return None
+
+
+def _uploaded_item_from_verified(item, record) -> UploadedItem:
+    metadata = item.metadata if isinstance(item.metadata, Mapping) else {}
+    return UploadedItem(
+        document_id=record.document_id,
+        document_name=record.document_name,
+        item_id=item.id,
+        key=item.key,
+        status=item.status,
+        chunk_count=item.chunks_count,
+        metadata=dict(metadata),
+        warnings=list(getattr(item, "warnings", []) or []),
+    )
+
+
+async def _revoke_confirmed(
+    registry,
+    access_token: str,
+    identity: object,
+    document_id: str,
+) -> None:
+    """Thu hồi tombstone và xác nhận; không giả định PATCH thành công."""
+    last_error: Exception | None = None
+    for _ in range(2):
+        try:
+            revoked = await registry.revoke_document(
+                access_token,
+                document_id,
+                owner_id=identity.subject,
+            )
+            if (
+                revoked is not None
+                and _same_owner(revoked.owner_id, identity.subject)
+                and revoked.revoked_at is not None
+            ):
+                return
+        except DocumentRegistryError as exc:
+            last_error = exc
+
+        try:
+            current = await registry.get_owned_document(
+                access_token,
+                document_id,
+                owner_id=identity.subject,
+                include_revoked=True,
+            )
+        except DocumentRegistryError as exc:
+            last_error = exc
+            continue
+
+        if (
+            current is not None
+            and _same_owner(current.owner_id, identity.subject)
+            and current.revoked_at is not None
+        ):
+            return
+
+    raise HTTPException(
+        status_code=503,
+        detail="Không thể xác nhận trạng thái thu hồi tài liệu.",
+    ) from last_error
+
+
+def _authorized_chunks(chunks: list, document_id: str) -> list:
+    return [
+        chunk
+        for chunk in chunks
+        if getattr(chunk, "document_id", None) == document_id
+    ]
+
+
+def _uploaded_item_matches(item: UploadedItem, record) -> bool:
+    return (
+        item.document_id == record.document_id
+        and item.key == build_registry_item_key(record.document_id)
+        and item.document_name == record.document_name
+    )
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     """Không trả traceback/chi tiết nội bộ hoặc secret ra client."""
@@ -341,40 +629,6 @@ class AskRequest(BaseModel):
         if not text:
             raise ValueError("không được để trống")
         return text
-
-
-def _select_ready_document(listing: object, document_id: str) -> dict:
-    """Tìm document và bảo đảm đã completed/searchable trước khi retrieval."""
-    raw_documents = (
-        listing.get("documents") if isinstance(listing, dict) else []
-    )
-    documents = raw_documents if isinstance(raw_documents, list) else []
-
-    document = next(
-        (
-            doc
-            for doc in documents
-            if isinstance(doc, dict)
-            and doc.get("document_id") == document_id
-        ),
-        None,
-    )
-    if document is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Không tìm thấy tài liệu với document_id đã cung cấp.",
-        )
-
-    status = str(document.get("status") or "")
-    if status != "completed" or document.get("searchable") is not True:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Tài liệu chưa sẵn sàng để tìm kiếm "
-                f"(trạng thái: {status or 'không xác định'})."
-            ),
-        )
-    return document
 
 
 def _empty_usage() -> dict[str, int]:
@@ -419,32 +673,9 @@ async def health():
 
 @app.get("/api/auth/me")
 async def auth_me(request: Request):
-    """Trả về ID người dùng đã xác thực từ Supabase access token.
-
-    Chỉ xác thực danh tính; chưa áp dụng phân quyền sở hữu cho các endpoint RAG.
-    """
+    """Trả về ID người dùng đã xác thực từ Supabase access token."""
     env = _worker_env(request)
-    authorization = _header_value(request.scope, b"authorization")
-
-    try:
-        identity = await authenticate_request(authorization, env)
-    except AuthConfigError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Xác thực chưa được cấu hình trên Worker.",
-        ) from exc
-    except AuthUnavailableError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Dịch vụ xác thực hiện không khả dụng.",
-        ) from exc
-    except InvalidTokenError as exc:
-        raise HTTPException(
-            status_code=401,
-            detail="Access token không hợp lệ hoặc đã hết hạn.",
-            headers={"WWW-Authenticate": "Bearer"},
-        ) from exc
-
+    identity, _ = await _authenticated_request(request, env)
     return {"user_id": identity.subject}
 
 
@@ -463,8 +694,9 @@ async def ai_search_status(request: Request):
 
 @app.post("/upload-pdf")
 async def upload_pdf(request: Request, file: UploadFile = File(...)):
-    """Upload PDF lên AI Search; không ghi file ra filesystem của ứng dụng."""
+    """Upload PDF lên AI Search sau khi đã đăng ký ownership trong Supabase."""
     env = _worker_env(request)
+    identity, access_token = await _authenticated_request(request, env)
     filename = file.filename or ""
 
     try:
@@ -492,26 +724,107 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
     except PDFValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    try:
-        async with AISearchClient.from_env(env) as client:
-            item = await client.upload_item(filename, content)
-    except AISearchConfigError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="AI Search chưa được cấu hình trên Worker.",
-        ) from exc
-    except PDFValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except AISearchError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="Không thể tải tài liệu lên Cloudflare AI Search.",
-        ) from exc
+    document_name = canonical_document_name(filename)
+    async with _registry_session(env) as registry:
+        record = await registry.create_document(access_token, document_name)
+        _ensure_owned_record(record, identity)
+        expected_key = build_registry_item_key(record.document_id)
+        try:
+            async with AISearchClient.from_env(env) as client:
+                item = None
+                verified = None
+                try:
+                    item = await client.upload_item(
+                        filename,
+                        content,
+                        document_id=record.document_id,
+                        item_key=expected_key,
+                        document_name=record.document_name,
+                    )
+                except AISearchRejectedError as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            "Không thể tải tài liệu lên Cloudflare AI Search."
+                        ),
+                    ) from exc
+                except AISearchError as exc:
+                    # Timeout/mất kết nối/phản hồi mơ hồ: tra cứu exact key
+                    # trước khi quyết định thu hồi hay tiếp tục.
+                    verified = await _resolve_upload_item(client, record)
+                    if verified is None:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_UPLOAD_VERIFICATION_DETAIL,
+                        ) from exc
+                    if _is_terminal_ai_search_status(verified.status):
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_TERMINAL_INDEXING_DETAIL,
+                        ) from exc
+                    item = _uploaded_item_from_verified(verified, record)
+
+                if not item.document_id_filterable:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=_UPLOAD_VERIFICATION_DETAIL,
+                    )
+                if _is_terminal_ai_search_status(item.status):
+                    raise HTTPException(
+                        status_code=502,
+                        detail=_TERMINAL_INDEXING_DETAIL,
+                    )
+                if not _uploaded_item_matches(item, record):
+                    raise HTTPException(
+                        status_code=502,
+                        detail=_UPLOAD_VERIFICATION_DETAIL,
+                    )
+                if verified is None:
+                    verified = await _resolve_upload_item(client, record)
+                    if verified is None:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_UPLOAD_VERIFICATION_DETAIL,
+                        )
+                    if _is_terminal_ai_search_status(verified.status):
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_TERMINAL_INDEXING_DETAIL,
+                        )
+        except HTTPException:
+            await _revoke_confirmed(
+                registry, access_token, identity, record.document_id
+            )
+            raise
+        except AISearchConfigError as exc:
+            http_error = HTTPException(
+                status_code=503,
+                detail="AI Search chưa được cấu hình trên Worker.",
+            )
+            await _revoke_confirmed(
+                registry, access_token, identity, record.document_id
+            )
+            raise http_error from exc
+        except PDFValidationError as exc:
+            http_error = HTTPException(status_code=400, detail=str(exc))
+            await _revoke_confirmed(
+                registry, access_token, identity, record.document_id
+            )
+            raise http_error from exc
+        except Exception as exc:
+            http_error = HTTPException(
+                status_code=502,
+                detail=_UPLOAD_VERIFICATION_DETAIL,
+            )
+            await _revoke_confirmed(
+                registry, access_token, identity, record.document_id
+            )
+            raise http_error from exc
 
     return {
         "message": _upload_message(item),
-        "document_id": item.document_id,
-        "document_name": item.document_name,
+        "document_id": record.document_id,
+        "document_name": record.document_name,
         "status": item.status,
         "chunk_count": item.chunk_count,
         "searchable": item.searchable,
@@ -525,12 +838,66 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
 
 
 @app.get("/documents")
-async def documents(request: Request):
-    """Liệt kê document; giữ shape {documents, total} của API hiện có."""
+async def documents(
+    request: Request,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(
+        DEFAULT_DOCUMENTS_PAGE_SIZE,
+        ge=1,
+        le=MAX_DOCUMENTS_PAGE_SIZE,
+    ),
+):
+    """Liệt kê document thuộc người dùng theo trang giới hạn.
+
+    Mỗi trang chỉ kiểm tra tối đa ``MAX_DOCUMENTS_PAGE_SIZE`` (50) dòng
+    registry bằng exact-key lookup tuần tự, có pagination rõ ràng.
+    """
     env = _worker_env(request)
+    identity, access_token = await _authenticated_request(request, env)
+    async with _registry_session(env) as registry:
+        registry_page = await registry.list_owned_documents(
+            access_token,
+            identity.subject,
+            active_only=True,
+            page=page,
+            page_size=page_size,
+        )
+
+    active_rows = [
+        row
+        for row in registry_page.records
+        if _same_owner(row.owner_id, identity.subject)
+        and row.revoked_at is None
+    ]
+    pagination = {
+        "page": registry_page.page,
+        "page_size": registry_page.page_size,
+        "has_more": registry_page.has_more,
+        "next_page": registry_page.next_page,
+    }
+    if not active_rows:
+        return {
+            "documents": [],
+            "total": 0,
+            "pagination": pagination,
+        }
+
+    documents: list[dict[str, object]] = []
     try:
         async with AISearchClient.from_env(env) as client:
-            return await client.list_documents()
+            for row in active_rows:
+                item = await _resolve_verified_item(client, row)
+                if item is None:
+                    continue
+                documents.append(
+                    {
+                        "document_id": row.document_id,
+                        "document_name": row.document_name,
+                        "chunk_count": item.chunks_count,
+                        "status": item.status,
+                        "searchable": item.searchable,
+                    }
+                )
     except AISearchConfigError as exc:
         raise HTTPException(
             status_code=503,
@@ -541,22 +908,42 @@ async def documents(request: Request):
             status_code=502,
             detail="Không thể lấy danh sách tài liệu từ Cloudflare AI Search.",
         ) from exc
+    return {
+        "documents": documents,
+        "total": len(documents),
+        "pagination": pagination,
+    }
 
 
 @app.post("/api/search")
 async def search(request: Request, body: SearchRequest):
-    """Tìm chunk trong đúng document đã hoàn tất index; không sinh câu trả lời."""
+    """Tìm chunk trong đúng document người dùng sở hữu; không sinh câu trả lời."""
     env = _worker_env(request)
+    identity, access_token = await _authenticated_request(request, env)
+
+    async with _registry_session(env) as registry:
+        record = await _get_active_owned_record(
+            registry, access_token, identity, body.document_id
+        )
+    if record is None:
+        raise _missing_document_http()
 
     try:
         async with AISearchClient.from_env(env) as client:
-            listing = await client.list_documents()
-            document = _select_ready_document(
-                listing, body.document_id
-            )
+            item = await _resolve_verified_item(client, record)
+            if item is None:
+                raise _missing_document_http()
+            if not item.searchable:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Tài liệu chưa sẵn sàng để tìm kiếm "
+                        f"(trạng thái: {item.status or 'không xác định'})."
+                    ),
+                )
             chunks = await client.search_chunks(
                 body.question,
-                body.document_id,
+                record.document_id,
                 top_k=body.top_k,
             )
     except AISearchConfigError as exc:
@@ -570,12 +957,13 @@ async def search(request: Request, body: SearchRequest):
             detail="Cloudflare AI Search hiện không thể xử lý yêu cầu.",
         ) from exc
 
+    authorized_chunks = _authorized_chunks(chunks, record.document_id)
     return {
-        "document_id": body.document_id,
-        "document_name": document.get("document_name"),
+        "document_id": record.document_id,
+        "document_name": record.document_name,
         "question": body.question,
-        "chunks": [chunk.to_dict() for chunk in chunks],
-        "total": len(chunks),
+        "chunks": [chunk.to_dict() for chunk in authorized_chunks],
+        "total": len(authorized_chunks),
     }
 
 
@@ -583,14 +971,31 @@ async def search(request: Request, body: SearchRequest):
 async def ask(request: Request, body: AskRequest):
     """Luồng RAG hoàn chỉnh: AI Search retrieval + OpenRouter generation."""
     env = _worker_env(request)
+    identity, access_token = await _authenticated_request(request, env)
+
+    async with _registry_session(env) as registry:
+        record = await _get_active_owned_record(
+            registry, access_token, identity, body.document_id
+        )
+    if record is None:
+        raise _missing_document_http()
 
     try:
         async with AISearchClient.from_env(env) as client:
-            listing = await client.list_documents()
-            _select_ready_document(listing, body.document_id)
+            item = await _resolve_verified_item(client, record)
+            if item is None:
+                raise _missing_document_http()
+            if not item.searchable:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Tài liệu chưa sẵn sàng để tìm kiếm "
+                        f"(trạng thái: {item.status or 'không xác định'})."
+                    ),
+                )
             chunks = await client.search_chunks(
                 body.question,
-                body.document_id,
+                record.document_id,
                 top_k=5,
             )
     except AISearchConfigError as exc:
@@ -605,7 +1010,7 @@ async def ask(request: Request, body: AskRequest):
         ) from exc
 
     usable_chunks = []
-    for chunk in chunks:
+    for chunk in _authorized_chunks(chunks, record.document_id):
         text = getattr(chunk, "text", None)
         if isinstance(text, str) and text.strip():
             usable_chunks.append(chunk)

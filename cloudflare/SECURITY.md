@@ -7,7 +7,12 @@ the remaining production-readiness work.
 > The dashboard Access application protects the Worker hostname(s) before
 > requests reach the Worker. It is **not** the same control as the
 > application-level Supabase JWT verification described below, and it does not
-> provide document-level ownership: RAG ownership enforcement is still pending.
+> provide document-level ownership.
+>
+> Task 1.2 adds backend Supabase RLS ownership enforcement for the RAG routes.
+> The current frontend does not send a Supabase `Authorization` header, so the
+> protected backend must not be deployed until the separate frontend Supabase
+> Auth integration task is complete.
 >
 > The Access policy is managed in the Cloudflare dashboard, is not defined in
 > this repository, and was not changed by this task.
@@ -22,6 +27,7 @@ the remaining production-readiness work.
   - `OPENROUTER_API_KEY`
   - `OPENROUTER_MODEL`, `OPENROUTER_MAX_TOKENS`, `OPENROUTER_TIMEOUT_SECONDS`
   - `SUPABASE_URL`, `SUPABASE_JWT_AUDIENCE`
+  - `SUPABASE_PUBLISHABLE_KEY` (publishable key only; never a service-role/secret key)
 - No credential is hardcoded, logged, returned to clients, or placed in an
   exception message.
 - `GET /api/ai-search/status` returns only `{"configured": boolean}`. It does
@@ -113,13 +119,60 @@ Verification rules:
   expired tokens return `401` with `WWW-Authenticate: Bearer`; missing/invalid
   configuration and unavailable JWKS return `503`.
 
-Ownership enforcement is intentionally **not** applied to RAG endpoints yet.
-`/upload-pdf`, `/documents`, `/api/search`, and `/ask` keep their previous
-behavior; a later task will authorize document access using the verified ID.
+### Document ownership registry (Task 1.2)
+
+`POST /upload-pdf`, `GET /documents`, `POST /api/search`, and `POST /ask` now
+require a valid Supabase access token. Ownership is enforced in Supabase
+Postgres, not in AI Search metadata:
+
+- `public.rag_documents` is an immutable ownership ledger with server-generated
+  `document_id`, `owner_id` defaulted from `auth.uid()`, and a monotonic
+  `revoked_at` tombstone (`NULL` to non-`NULL` only; never cleared).
+- PostgREST calls use the user's verified access token plus the publishable
+  key. No service-role key is used. RLS scopes rows to `auth.uid()`; users can
+  only insert `document_name`, select their own rows, and revoke their own
+  active row.
+- The AI Search item key is deterministic from the registry UUID:
+  `{document_id}-document.pdf`. Uploads use a preallocated registry ID and
+  require exact item lookup via the AI Search Items List Beta API (`key` +
+  `source=builtin`), exact key/metadata `document_id` + `document_name` match,
+  and per-chunk `document_id` verification. Items List failures are treated as
+  unavailable, never skipped or replaced by unbounded listing.
+- Uploads reserve the registry row before AI Search. Definite AI Search
+  rejection (other 4xx responses and `success=false`) revokes immediately;
+  timeout/connection/ambiguous outcomes (408, 429, 5xx, timeout, connection
+  loss) use a bounded exact-key lookup with a small retry (at most 3 attempts,
+  50 ms delay) before deciding whether to revoke. Accepted uploads retry missing
+  exact-key visibility the same way. The **3-attempt, 50 ms window is
+  provisional** until staging measures actual AI Search read-after-write
+  visibility latency; staging must validate and tune this retry window before
+  production relies on it. Success requires exact metadata, filterability, and
+  an item not in a terminal status. If verification or revocation cannot be
+  confirmed, the request returns an error and never reports success. Physical
+  AI Search DELETE is not part of Task 1.2; logical isolation remains complete
+  through the registry/tombstone and verification.
+- Terminal AI Search statuses (`error`, `skipped`, `outdated`) are treated as
+  failed uploads: the registry row is revoked and no ordinary upload success
+  is returned. Terminal or non-searchable items cannot be searched or chatted.
+- `GET /documents` is bounded to `page_size=50` by default/max (50 sequential
+  exact-key verifications per request, no unbounded parallel lookups). It
+  accepts `page` (>=1) and `page_size` (1..50) and returns explicit
+  `pagination: {page, page_size, has_more, next_page}` alongside
+  `{documents, total}`; no silent truncation after a hidden page cap. `total`
+  is the number of verified documents returned on the current page, not a
+  global total. `has_more` / `next_page` indicate additional active owned
+  registry candidates beyond the current page, not necessarily additional
+  verified AI Search documents.
+- Revoked, unregistered, legacy, missing, ambiguous, and metadata-mismatched
+  items are excluded. Legacy AI Search documents are never automatically
+  assigned or backfilled.
+- The protected backend must not be deployed until a separate frontend Supabase
+  Auth integration task supplies `Authorization: Bearer <access_token>`; Cloudflare
+  Access is not a substitute for that token.
 
 Cloudflare Access is the outer edge gate. A caller that passes Access still
-needs a valid Supabase access token for `GET /api/auth/me`; Access does not
-issue or validate that token.
+needs a valid Supabase access token for `GET /api/auth/me` and the protected RAG
+routes; Access does not issue or validate that token.
 
 ## 4. Response security headers
 
@@ -151,9 +204,10 @@ This is intentionally separate from Supabase JWT authentication:
 | Cloudflare Access | Edge, Worker hostname(s) | The request passed the dashboard Access policy (for example, an allowed email or IdP group). |
 | Supabase JWT (`GET /api/auth/me`) | Worker route | The caller presented a valid, unexpired Supabase access token; the Worker has a verified user UUID. |
 
-Neither layer currently authorizes individual RAG documents. The verified
-Supabase ID is not yet used to restrict `/upload-pdf`, `/documents`,
-`/api/search`, or `/ask`; that ownership work is a separate task.
+Neither layer establishes AI Search ownership by itself. The backend uses the
+verified Supabase ID with the Supabase RLS document registry to restrict
+`/upload-pdf`, `/documents`, `/api/search`, and `/ask`; the current frontend
+still needs the separate Supabase Auth integration before deployment.
 
 Dashboard-managed checks (not changed by this task):
 
@@ -233,9 +287,21 @@ frontends are intentionally separate copies.
   `Cf-Access-Jwt-Assertion` itself and does not use the Access identity for
   authorization. The Access application/policy is dashboard-managed and is not
   part of this repository.
-- Supabase JWT auth currently protects only `GET /api/auth/me`. RAG endpoints
-  remain reachable by callers allowed through the edge layer and still have no
-  per-user document ownership enforcement.
+- Supabase JWT auth and RLS ownership now protect `GET /api/auth/me` and the
+  four RAG routes, but the current frontend does not send an `Authorization`
+  header. Do not deploy the protected backend before the frontend Supabase Auth
+  integration task is complete.
+- Physical cleanup of legacy/unregistered AI Search items and failed physical
+  uploads is deferred; logical isolation is enforced by the registry and
+  verification, while AI Search Items List/DELETE Beta behavior and metadata
+  filterability require staging verification.
+- AI Search read-after-write visibility latency has not been measured. The
+  3-attempt, 50 ms exact-key retry window is provisional; staging must measure
+  actual latency and validate or tune the retry window before production
+  reliance.
+- The RLS migration `cloudflare/migrations/20261215_rag_documents.sql` is a
+  review/application artifact and was not executed by the test suite; staging
+  verification with two real users is required before production rollout.
 - Access identity and Supabase identity are independent; the Worker does not
   map an Access email to a Supabase `sub`.
 - No WAF custom rules, Turnstile, or bot protection are configured.

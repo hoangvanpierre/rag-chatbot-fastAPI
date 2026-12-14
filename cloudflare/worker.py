@@ -32,6 +32,12 @@ from openrouter import (
     OpenRouterUnavailableError,
     build_rag_messages,
 )
+from supabase_auth import (
+    AuthConfigError,
+    AuthUnavailableError,
+    InvalidTokenError,
+    authenticate_request,
+)
 
 app = FastAPI(title="RAG Chatbot Cloudflare Prototype", debug=False)
 
@@ -409,6 +415,37 @@ async def health():
         "service": "rag-chatbot-cloudflare",
         "runtime": "cloudflare-python-worker",
     }
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    """Trả về ID người dùng đã xác thực từ Supabase access token.
+
+    Chỉ xác thực danh tính; chưa áp dụng phân quyền sở hữu cho các endpoint RAG.
+    """
+    env = _worker_env(request)
+    authorization = _header_value(request.scope, b"authorization")
+
+    try:
+        identity = await authenticate_request(authorization, env)
+    except AuthConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Xác thực chưa được cấu hình trên Worker.",
+        ) from exc
+    except AuthUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Dịch vụ xác thực hiện không khả dụng.",
+        ) from exc
+    except InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Access token không hợp lệ hoặc đã hết hạn.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    return {"user_id": identity.subject}
 
 
 @app.get("/api/ai-search/status")

@@ -287,6 +287,7 @@ def create_async_client(
     *,
     http_client: httpx.AsyncClient | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     """Build an AsyncClient, preserving an injected client/transport.
@@ -294,6 +295,9 @@ def create_async_client(
     - Workers Pyodide: native Fetch transport.
     - Normal CPython: standard HTTPX transport.
     - Tests: a supplied `http_client` is returned unchanged.
+
+    `max_response_bytes` is enforced by the Workers Fetch transport while the
+    body is streamed, before it is buffered in memory.
     """
     if http_client is not None:
         return http_client
@@ -301,7 +305,9 @@ def create_async_client(
     client_timeout = httpx.Timeout(timeout)
     if is_worker_runtime():
         return httpx.AsyncClient(
-            transport=WorkersFetchTransport(),
+            transport=WorkersFetchTransport(
+                max_response_bytes=max_response_bytes
+            ),
             timeout=client_timeout,
             **kwargs,
         )

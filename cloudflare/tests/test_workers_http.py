@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ai_search import AISearchClient, AISearchConfig  # noqa: E402
 from openrouter import OpenRouterClient, OpenRouterConfig  # noqa: E402
 from workers_http import (  # noqa: E402
+    MAX_RESPONSE_BYTES,
     FetchResponseTooLarge,
     WorkersFetchTransport,
     create_async_client,
@@ -522,17 +523,53 @@ def test_worker_runtime_selects_fetch_transport(monkeypatch):
     marker_transport = httpx.MockTransport(
         lambda request: httpx.Response(200)
     )
+    captured = {}
+
+    def fake_transport(**kwargs):
+        captured.update(kwargs)
+        return marker_transport
+
     monkeypatch.setattr(
         sys.modules["workers_http"], "is_worker_runtime", lambda: True
     )
     monkeypatch.setattr(
         sys.modules["workers_http"],
         "WorkersFetchTransport",
-        lambda: marker_transport,
+        fake_transport,
     )
 
     client = create_async_client()
     assert client._transport is marker_transport
+    assert captured["max_response_bytes"] == MAX_RESPONSE_BYTES
+
+    async def close():
+        await client.aclose()
+
+    asyncio.run(close())
+
+
+def test_worker_runtime_passes_custom_response_cap(monkeypatch):
+    marker_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200)
+    )
+    captured = {}
+
+    def fake_transport(**kwargs):
+        captured.update(kwargs)
+        return marker_transport
+
+    monkeypatch.setattr(
+        sys.modules["workers_http"], "is_worker_runtime", lambda: True
+    )
+    monkeypatch.setattr(
+        sys.modules["workers_http"],
+        "WorkersFetchTransport",
+        fake_transport,
+    )
+
+    client = create_async_client(max_response_bytes=4096)
+    assert client._transport is marker_transport
+    assert captured == {"max_response_bytes": 4096}
 
     async def close():
         await client.aclose()

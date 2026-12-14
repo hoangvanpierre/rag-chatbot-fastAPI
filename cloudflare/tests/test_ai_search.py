@@ -826,6 +826,7 @@ def test_network_error_is_safe():
         (408, AISearchUnavailableError),
         (409, AISearchRejectedError),
         (429, AISearchUnavailableError),
+        (499, AISearchUnavailableError),
         (500, AISearchUnavailableError),
         (503, AISearchUnavailableError),
     ],

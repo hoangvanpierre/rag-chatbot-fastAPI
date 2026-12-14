@@ -140,8 +140,8 @@ Postgres, not in AI Search metadata:
   unavailable, never skipped or replaced by unbounded listing.
 - Uploads reserve the registry row before AI Search. Definite AI Search
   rejection (other 4xx responses and `success=false`) revokes immediately;
-  timeout/connection/ambiguous outcomes (408, 429, 5xx, timeout, connection
-  loss) use a bounded exact-key lookup with a small retry (at most 3 attempts,
+  timeout/connection/ambiguous outcomes (408, 429, 499, 5xx, timeout,
+  connection loss) use a bounded exact-key lookup with a small retry (at most 3 attempts,
   50 ms delay) before deciding whether to revoke. Accepted uploads retry missing
   exact-key visibility the same way. The **3-attempt, 50 ms window is
   provisional** until staging measures actual AI Search read-after-write

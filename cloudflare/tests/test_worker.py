@@ -2190,6 +2190,7 @@ def mock_ai_item_payload(
     [
         pytest.param("408", id="http-408"),
         pytest.param("429", id="http-429"),
+        pytest.param("499", id="http-499"),
         pytest.param("503", id="http-5xx"),
         pytest.param("timeout", id="read-timeout"),
     ],
@@ -2229,6 +2230,7 @@ def test_real_ai_client_ambiguous_upload_resolves_then_revokes(
     [
         pytest.param("408", id="http-408"),
         pytest.param("429", id="http-429"),
+        pytest.param("499", id="http-499"),
         pytest.param("503", id="http-5xx"),
         pytest.param("timeout", id="read-timeout"),
     ],

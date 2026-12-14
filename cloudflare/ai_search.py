@@ -75,7 +75,7 @@ class AISearchError(Exception):
 
 
 class AISearchUnavailableError(AISearchError):
-    """Timeout, lỗi kết nối hoặc 5xx/429: kết quả upload có thể chưa rõ ràng."""
+    """Timeout, lỗi kết nối hoặc 408/429/499/5xx: upload có thể chưa rõ ràng."""
 
 
 class AISearchRejectedError(AISearchError):
@@ -579,7 +579,7 @@ class AISearchClient:
         error = self._error_from_payload(
             payload, status_code=response.status_code
         )
-        if response.status_code in {408, 429} or response.status_code >= 500:
+        if response.status_code in {408, 429, 499} or response.status_code >= 500:
             return AISearchUnavailableError(
                 str(error), status_code=response.status_code
             )

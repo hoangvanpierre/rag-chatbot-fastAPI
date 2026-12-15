@@ -505,6 +505,128 @@ h2 {
   border: 0;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.account-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.auth-user-email {
+  max-width: 240px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.button-small {
+  width: auto;
+  padding: 8px 12px;
+  font-size: 0.78rem;
+}
+
+.auth-screen {
+  display: grid;
+  width: min(520px, calc(100% - 32px));
+  margin: 36px auto 60px;
+  place-items: center;
+}
+
+.auth-card {
+  width: 100%;
+  border: 1px solid rgba(220, 229, 223, 0.9);
+  border-radius: var(--radius);
+  padding: 28px;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: var(--shadow);
+}
+
+.auth-card h2 {
+  margin-bottom: 20px;
+  font-size: 1.45rem;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.auth-tab {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--muted);
+  background: #f7faf8;
+  font-size: 0.82rem;
+  font-weight: 800;
+}
+
+.auth-tab.is-active {
+  border-color: #7fc5ac;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.auth-form {
+  display: grid;
+  gap: 8px;
+}
+
+.auth-form label {
+  margin-top: 6px;
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.auth-form input {
+  width: 100%;
+  border: 1px solid #cddbd3;
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--ink);
+  background: #fff;
+  outline: none;
+}
+
+.auth-form input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(11, 107, 79, 0.12);
+}
+
+.auth-form .button {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.auth-form .status {
+  margin-top: 4px;
+}
+
+.auth-error {
+  margin-top: 8px;
+}
+
+.load-more-button {
+  margin-top: 14px;
+}
+
+#documents-pagination-status {
+  margin-top: 6px;
+}
+
 @media (max-width: 900px) {
   .app-header,
   .layout {
@@ -528,6 +650,14 @@ h2 {
 
   .docs-link {
     margin-top: 0;
+  }
+
+  .header-actions {
+    justify-content: flex-start;
+  }
+
+  .auth-card {
+    padding: 22px;
   }
 
   .chat-heading {

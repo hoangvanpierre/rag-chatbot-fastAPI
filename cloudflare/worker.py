@@ -51,6 +51,7 @@ from supabase_documents import (
     DEFAULT_DOCUMENTS_PAGE_SIZE,
     MAX_DOCUMENTS_PAGE_SIZE,
     DocumentRegistryClient,
+    SupabaseDocumentsConfig,
     DocumentRegistryConfigError,
     DocumentRegistryError,
     DocumentRegistryForbiddenError,
@@ -669,6 +670,26 @@ async def health():
         "service": "rag-chatbot-cloudflare",
         "runtime": "cloudflare-python-worker",
     }
+
+
+@app.get("/api/auth/config")
+async def auth_config(request: Request):
+    """Cấu hình công khai Supabase cho frontend; không yêu cầu JWT."""
+    env = _worker_env(request)
+    try:
+        config = SupabaseDocumentsConfig.from_env(env)
+    except DocumentRegistryConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Cấu hình xác thực công khai chưa khả dụng.",
+        ) from exc
+    return JSONResponse(
+        content={
+            "supabase_url": config.project_url,
+            "supabase_publishable_key": config.publishable_key,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/auth/me")

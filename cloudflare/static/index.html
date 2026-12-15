@@ -6,6 +6,7 @@
   <meta name="description" content="RAG Chatbot — hỏi đáp tài liệu PDF cục bộ">
   <title>RAG Chatbot</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -15,10 +16,68 @@
       <h1>RAG Chatbot</h1>
       <p class="subtitle">Chọn một tài liệu, đặt câu hỏi và xem câu trả lời có trích xuất từ nội dung PDF.</p>
     </div>
-    <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API docs</a>
+    <div class="header-actions">
+      <div id="account-controls" class="account-controls" hidden>
+        <span id="auth-user-email" class="auth-user-email"></span>
+        <button id="sign-out-button" class="button button-secondary button-small" type="button">
+          Đăng xuất
+        </button>
+      </div>
+      <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API docs</a>
+    </div>
   </header>
 
-  <main class="layout">
+  <section id="auth-screen" class="auth-screen" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <p class="eyebrow">SUPABASE AUTH</p>
+      <h2 id="auth-title">Đăng nhập để tiếp tục</h2>
+
+      <div id="auth-loading" class="empty-state" role="status" aria-live="polite">
+        <strong>Đang kiểm tra phiên đăng nhập</strong>
+        <span>Vui lòng chờ trong giây lát.</span>
+      </div>
+
+      <div id="auth-error" class="empty-state empty-state-error" role="alert" hidden>
+        <strong>Không thể khởi tạo xác thực</strong>
+        <span id="auth-error-message">Vui lòng thử lại sau.</span>
+        <button id="auth-retry-button" class="button button-secondary" type="button">
+          Thử lại
+        </button>
+      </div>
+
+      <div id="auth-forms" hidden>
+        <p id="auth-status-message" class="status" role="status" aria-live="polite"></p>
+        <div class="auth-tabs" role="tablist" aria-label="Chế độ xác thực">
+          <button id="show-sign-in" class="auth-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="sign-in-form">
+            Đăng nhập
+          </button>
+          <button id="show-sign-up" class="auth-tab" type="button" role="tab" aria-selected="false" aria-controls="sign-up-form">
+            Đăng ký
+          </button>
+        </div>
+
+        <form id="sign-in-form" class="auth-form" aria-labelledby="show-sign-in">
+          <label for="sign-in-email">Email</label>
+          <input id="sign-in-email" type="email" name="email" autocomplete="email" required>
+          <label for="sign-in-password">Mật khẩu</label>
+          <input id="sign-in-password" type="password" name="password" autocomplete="current-password" required minlength="6">
+          <button id="sign-in-submit" class="button button-primary" type="submit">Đăng nhập</button>
+          <p id="sign-in-status" class="status" role="status" aria-live="polite"></p>
+        </form>
+
+        <form id="sign-up-form" class="auth-form" aria-labelledby="show-sign-up" hidden>
+          <label for="sign-up-email">Email</label>
+          <input id="sign-up-email" type="email" name="email" autocomplete="email" required>
+          <label for="sign-up-password">Mật khẩu</label>
+          <input id="sign-up-password" type="password" name="password" autocomplete="new-password" required minlength="6">
+          <button id="sign-up-submit" class="button button-primary" type="submit">Đăng ký</button>
+          <p id="sign-up-status" class="status" role="status" aria-live="polite"></p>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <main id="app-shell" class="layout" hidden>
     <aside class="sidebar" aria-label="Tài liệu">
       <section class="panel">
         <div class="panel-heading">
@@ -41,6 +100,10 @@
           <span id="documents-error-message">Vui lòng thử lại sau.</span>
         </div>
         <div id="document-list" class="document-list" role="list" hidden></div>
+        <button id="load-more-button" class="button button-secondary load-more-button" type="button" aria-controls="document-list" hidden disabled>
+          Tải thêm tài liệu
+        </button>
+        <p id="documents-pagination-status" class="status" role="status" aria-live="polite"></p>
       </section>
 
       <section class="panel upload-panel">

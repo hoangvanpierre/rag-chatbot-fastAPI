@@ -137,6 +137,93 @@ def assert_security_headers(response) -> None:
     assert response.headers["x-frame-options"] == "DENY"
 
 
+def test_auth_config_returns_only_public_config_without_auth():
+    public_key = "sb_publishable_test_public_key_1234567890"
+    env = {
+        "SUPABASE_URL": "https://Poc-Project.supabase.co/",
+        "SUPABASE_PUBLISHABLE_KEY": public_key,
+        "CLOUDFLARE_API_TOKEN": "secret-worker-token",
+        "OPENROUTER_API_KEY": "secret-openrouter-token",
+        "SUPABASE_JWT_AUDIENCE": "authenticated",
+    }
+    with make_client(env) as client:
+        response = client.get("/api/auth/config")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "supabase_url": "https://poc-project.supabase.co",
+        "supabase_publishable_key": public_key,
+    }
+    assert set(response.json()) == {
+        "supabase_url",
+        "supabase_publishable_key",
+    }
+    assert response.headers["cache-control"] == "no-store"
+    assert "secret-worker-token" not in response.text
+    assert "secret-openrouter-token" not in response.text
+    assert_security_headers(response)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"SUPABASE_URL": "https://poc-project.supabase.co"},
+        {
+            "SUPABASE_PUBLISHABLE_KEY": (
+                "sb_publishable_test_public_key_1234567890"
+            )
+        },
+        {
+            "SUPABASE_URL": "http://poc-project.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": (
+                "sb_publishable_test_public_key_1234567890"
+            ),
+        },
+    ],
+)
+def test_auth_config_missing_or_invalid_configuration_is_generic_503(env):
+    with make_client(env) as client:
+        response = client.get("/api/auth/config")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Cấu hình xác thực công khai chưa khả dụng."
+    }
+    assert "supabase_url" not in response.text
+    assert "supabase_publishable_key" not in response.text
+    assert_security_headers(response)
+
+
+@pytest.mark.parametrize(
+    "secret_key",
+    [
+        "sb_secret_abcdefghijklmnopqrstuvwxyz",
+        "sb_publishable_service_role_1234567890",
+        (
+            "eyJhbGciOiJIUzI1NiJ9."
+            "c2VydmljZV9yb2xl."
+            "c2ln"
+        ),
+    ],
+)
+def test_auth_config_rejects_secret_or_service_role_keys(secret_key):
+    env = {
+        "SUPABASE_URL": "https://poc-project.supabase.co",
+        "SUPABASE_PUBLISHABLE_KEY": secret_key,
+    }
+    with make_client(env) as client:
+        response = client.get("/api/auth/config")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Cấu hình xác thực công khai chưa khả dụng."
+    }
+    assert secret_key not in response.text
+    assert "supabase_publishable_key" not in response.text
+    assert_security_headers(response)
+
+
 def test_auth_me_returns_verified_user_id(monkeypatch):
     captured = {}
 

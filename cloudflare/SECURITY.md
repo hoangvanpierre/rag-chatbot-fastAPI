@@ -9,10 +9,11 @@ the remaining production-readiness work.
 > application-level Supabase JWT verification described below, and it does not
 > provide document-level ownership.
 >
-> Task 1.2 adds backend Supabase RLS ownership enforcement for the RAG routes.
-> The current frontend does not send a Supabase `Authorization` header, so the
-> protected backend must not be deployed until the separate frontend Supabase
-> Auth integration task is complete.
+> Task 1.2 adds backend Supabase RLS ownership enforcement for the RAG routes,
+> and Task 1.3 adds Supabase Auth sign-in/sign-up, session handling, and Bearer
+> token attachment in the Cloudflare frontend. Deployment still requires
+> Supabase Auth redirect URL configuration for the Worker origin and staging
+> verification of the browser auth flows described below.
 >
 > The Access policy is managed in the Cloudflare dashboard, is not defined in
 > this repository, and was not changed by this task.
@@ -74,6 +75,22 @@ the remaining production-readiness work.
   client-supplied names never select a different document.
 
 ## 3. Supabase JWT authentication
+
+### Public auth configuration endpoint
+
+`GET /api/auth/config` is the only new unauthenticated endpoint. It validates
+`SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` with the existing Supabase
+configuration validation and returns exactly:
+
+```json
+{"supabase_url": "...", "supabase_publishable_key": "..."}
+```
+
+It sets `Cache-Control: no-store`, returns a generic `503` for missing or
+invalid configuration, and never returns service-role keys, secret keys, JWTs,
+or any other Worker environment bindings.
+
+### Access token verification
 
 `GET /api/auth/me` verifies a Supabase **access token** (asymmetric `ES256`)
 locally in the Worker and returns only the verified subject:
@@ -166,13 +183,51 @@ Postgres, not in AI Search metadata:
 - Revoked, unregistered, legacy, missing, ambiguous, and metadata-mismatched
   items are excluded. Legacy AI Search documents are never automatically
   assigned or backfilled.
-- The protected backend must not be deployed until a separate frontend Supabase
-  Auth integration task supplies `Authorization: Bearer <access_token>`; Cloudflare
-  Access is not a substitute for that token.
+### Frontend Supabase Auth session flow (Task 1.3)
 
-Cloudflare Access is the outer edge gate. A caller that passes Access still
-needs a valid Supabase access token for `GET /api/auth/me` and the protected RAG
-routes; Access does not issue or validate that token.
+`cloudflare/static/index.html` loads the pinned Supabase JavaScript SDK v2 UMD
+build (`@supabase/supabase-js@2.120.1`) before `app.js`. The frontend fetches
+`GET /api/auth/config`, creates one Supabase client using browser session
+persistence, automatic token refresh, and URL session detection, and subscribes
+to `onAuthStateChange` (`INITIAL_SESSION`, `SIGNED_IN`, `SIGNED_OUT`,
+`TOKEN_REFRESHED`, `USER_UPDATED`) with a synchronous callback; asynchronous
+work is deferred outside the callback.
+
+- On initial restoration the frontend obtains the current session via
+  `supabase.auth.getSession()`. Without a session it shows the auth UI and makes
+  no protected RAG requests. With a session it calls `GET /api/auth/me` with
+  `Authorization: Bearer <access_token>`, requires the returned `user_id` to
+  match `session.user.id`, and only then shows the application and loads
+  documents.
+- Every protected frontend API request (`GET /documents`, `POST /upload-pdf`,
+  `POST /ask`) obtains the current session through `getSession()` and attaches
+  `Authorization: Bearer <access_token>`. Requests use same-origin relative
+  Worker paths only; access tokens are never attached to CDN or Supabase Auth
+  requests, and multipart uploads do not manually set Content-Type.
+- On user identity change or sign-out, the frontend immediately invalidates
+  in-flight work/aborts protected requests, clears documents, pagination,
+  selection, upload/chat state, and chat messages, and does not load documents
+  until the new session passes `/api/auth/me`. A `TOKEN_REFRESHED` event for the
+  same user does not clear documents or chat UI. Late responses from an old
+  session are ignored and cannot modify the current account's UI.
+- The frontend uses `signUp` with
+  `emailRedirectTo: window.location.origin + "/"`, `signInWithPassword`, and
+  `signOut({ scope: "local" })`. It does not log passwords, access tokens,
+  refresh tokens, or session objects. Supabase JS manages session persistence
+  automatically through its default browser storage (`localStorage`), enabled
+  by `persistSession: true`; the frontend does not implement separate custom
+  token-storage logic or manually write session data to storage.
+- `/documents` pagination requests `page`/`page_size`, uses
+  `pagination.has_more`/`next_page`, appends unique documents for Load More,
+  resets on account changes/sign-out, and refreshes page 1 after upload.
+
+Deployment still requires Supabase Auth redirect URL configuration for the
+Worker origin and staging verification of browser sign-up/email confirmation,
+session restoration, token refresh, sign-out, and two-user document isolation.
+Cloudflare Access is the outer edge gate; it is separate from Supabase Auth and
+is not a substitute for the Supabase access token. A caller that passes Access
+still needs a valid Supabase access token for `GET /api/auth/me` and the
+protected RAG routes; Access does not issue or validate that token.
 
 ## 4. Response security headers
 
@@ -206,8 +261,10 @@ This is intentionally separate from Supabase JWT authentication:
 
 Neither layer establishes AI Search ownership by itself. The backend uses the
 verified Supabase ID with the Supabase RLS document registry to restrict
-`/upload-pdf`, `/documents`, `/api/search`, and `/ask`; the current frontend
-still needs the separate Supabase Auth integration before deployment.
+`/upload-pdf`, `/documents`, `/api/search`, and `/ask`, and the frontend attaches
+the verified Supabase session token to protected Worker calls. Access identity
+and Supabase identity remain independent; deployment still requires Supabase
+redirect URL configuration and staging verification of the browser auth flow.
 
 Dashboard-managed checks (not changed by this task):
 
@@ -274,8 +331,13 @@ The Worker now serves its own frontend copy from `cloudflare/static/`:
 
 The Cloudflare copy enforces a **4 MiB** client-side upload limit
 (`MAX_FILE_SIZE = 4 * 1024 * 1024`) and displays “Tối đa 4 MB” in the upload UI.
-`wrangler.jsonc` points `assets.directory` at `./static` while preserving the
-`ASSETS` binding, `run_worker_first: true`, and route priority.
+It uses the pinned Supabase JavaScript SDK v2 UMD CDN build and the auth/session
+flow described in Section 3; Supabase JS manages session persistence through
+its default browser storage (`localStorage`) with `persistSession: true`, while
+the frontend does not implement separate custom token-storage logic or manually
+write session data to storage. `wrangler.jsonc` points `assets.directory` at
+`./static` while preserving the `ASSETS` binding, `run_worker_first: true`, and
+route priority.
 
 The shared root `../static/` files and the local FastAPI application are
 unchanged and retain their existing 10 MB behavior. The Cloudflare and local
@@ -287,10 +349,15 @@ frontends are intentionally separate copies.
   `Cf-Access-Jwt-Assertion` itself and does not use the Access identity for
   authorization. The Access application/policy is dashboard-managed and is not
   part of this repository.
-- Supabase JWT auth and RLS ownership now protect `GET /api/auth/me` and the
-  four RAG routes, but the current frontend does not send an `Authorization`
-  header. Do not deploy the protected backend before the frontend Supabase Auth
-  integration task is complete.
+- Supabase JWT auth and RLS ownership protect `GET /api/auth/me` and the four
+  RAG routes, and the frontend attaches Supabase session Bearer tokens. Live
+  browser flows (email confirmation, session restoration, auto-refresh,
+  sign-out, two-user isolation) have not been exercised against a live
+  Supabase project in the offline test environment and require staging
+  verification plus Supabase redirect URL configuration before deployment.
+- The frontend auth/config tests are offline static/script checks; a manual
+  browser smoke test with real Supabase Auth is still required before
+  production rollout.
 - Physical cleanup of legacy/unregistered AI Search items and failed physical
   uploads is deferred; logical isolation is enforced by the registry and
   verification, while AI Search Items List/DELETE Beta behavior and metadata

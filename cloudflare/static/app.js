@@ -4,6 +4,9 @@
   // Cloudflare Worker copy: upload limit is 4 MiB.
   const MAX_FILE_SIZE = 4 * 1024 * 1024;
   const DOCUMENTS_PAGE_SIZE = 50;
+  const PENDING_INDEXING_STATUSES = new Set(["verifying", "queued", "running"]);
+  const STATUS_POLL_INTERVAL_MS = 15000;
+  const STATUS_POLL_MAX_BACKOFF_MS = 60000;
 
   const state = {
     documents: [],
@@ -82,6 +85,10 @@
   let localSignOutSequence = 0;
   let documentsRequestGeneration = 0;
   let isAuthInitializing = false;
+  let statusPollTimer = null;
+  let statusPollGeneration = 0;
+  let statusPollInFlight = false;
+  let statusPollErrors = 0;
   const activeControllers = new Set();
   const authEventWaiters = new Set();
 
@@ -151,6 +158,39 @@
   const selectedDocument = () =>
     state.documents.find((docRecord) => docRecord.document_id === state.selectedDocumentId) || null;
 
+  const normalizeDocumentStatus = (docRecord) =>
+    docRecord && typeof docRecord.status === "string"
+      ? docRecord.status.trim().toLowerCase()
+      : "";
+
+  const isPendingIndexingDocument = (docRecord) =>
+    PENDING_INDEXING_STATUSES.has(normalizeDocumentStatus(docRecord));
+
+  const hasPendingDocuments = () =>
+    state.documents.some((docRecord) => isPendingIndexingDocument(docRecord));
+
+  const documentStatusInfo = (docRecord) => {
+    const status = normalizeDocumentStatus(docRecord);
+    if (status === "completed") {
+      return docRecord?.searchable === true
+        ? { key: "ready", label: "Sẵn sàng" }
+        : { key: "completed_empty", label: "Hoàn tất nhưng chưa có chunk tìm kiếm" };
+    }
+    if (status === "verifying") {
+      return { key: "verifying", label: "Đang xác minh" };
+    }
+    if (status === "queued") {
+      return { key: "queued", label: "Đang xếp hàng" };
+    }
+    if (status === "running") {
+      return { key: "running", label: "Đang xử lý" };
+    }
+    if (status === "error" || status === "skipped" || status === "outdated") {
+      return { key: "failed", label: "Thất bại" };
+    }
+    return { key: "unknown", label: "Chưa xác định" };
+  };
+
   const setStatus = (element, message, kind = "") => {
     element.textContent = message;
     element.classList.remove("is-error", "is-success");
@@ -183,6 +223,51 @@
       controller.abort();
     }
     activeControllers.clear();
+  };
+
+  const clearStatusPollTimer = () => {
+    if (statusPollTimer !== null) {
+      clearTimeout(statusPollTimer);
+      statusPollTimer = null;
+    }
+  };
+
+  const cancelStatusPolling = () => {
+    statusPollGeneration += 1;
+    clearStatusPollTimer();
+    statusPollInFlight = false;
+    statusPollErrors = 0;
+  };
+
+  const statusPollDelay = () => {
+    const multiplier = Math.min(2 ** statusPollErrors, 4);
+    return Math.min(
+      STATUS_POLL_INTERVAL_MS * multiplier,
+      STATUS_POLL_MAX_BACKOFF_MS
+    );
+  };
+
+  const scheduleStatusPolling = () => {
+    if (
+      !state.isAuthenticated ||
+      !activeUserId ||
+      state.documentsStatus !== "ready" ||
+      !hasPendingDocuments()
+    ) {
+      clearStatusPollTimer();
+      return;
+    }
+    if (statusPollTimer !== null || statusPollInFlight) {
+      return;
+    }
+    const generation = statusPollGeneration;
+    statusPollTimer = setTimeout(() => {
+      statusPollTimer = null;
+      if (generation !== statusPollGeneration) {
+        return;
+      }
+      void pollDocumentStatuses(generation);
+    }, statusPollDelay());
   };
 
   const updateAccountDisplay = (session) => {
@@ -270,6 +355,7 @@
   };
 
   const resetApplicationState = () => {
+    cancelStatusPolling();
     documentsRequestGeneration += 1;
     state.documents = [];
     state.documentsStatus = "idle";
@@ -563,12 +649,29 @@
   };
 
   const updateChatAvailability = () => {
-    const canChat = state.isAuthenticated && Boolean(state.selectedDocumentId);
+    const documentInfo = selectedDocument();
+    const canChat = Boolean(
+      state.isAuthenticated &&
+      state.selectedDocumentId &&
+      documentInfo &&
+      documentInfo.searchable === true
+    );
     const ready = canChat && !state.isSending;
     elements.questionInput.disabled = !canChat;
     elements.sendButton.disabled = !ready;
-    elements.chatState.textContent = state.isSending ? "Đang xử lý" : "Sẵn sàng";
-    elements.chatState.style.opacity = state.isSending ? "0.7" : "1";
+    if (state.isSending) {
+      elements.chatState.textContent = "Đang xử lý";
+      elements.chatState.style.opacity = "0.7";
+    } else if (documentInfo && !canChat) {
+      const statusInfo = documentStatusInfo(documentInfo);
+      elements.chatState.textContent = statusInfo.key === "failed"
+        ? "Thất bại"
+        : statusInfo.label;
+      elements.chatState.style.opacity = "0.7";
+    } else {
+      elements.chatState.textContent = "Sẵn sàng";
+      elements.chatState.style.opacity = "1";
+    }
   };
 
   const renderSelectedDocument = () => {
@@ -577,10 +680,11 @@
       elements.selectedDocumentTitle.textContent = "Chọn một tài liệu";
       elements.selectedDocumentMeta.textContent = "Câu trả lời chỉ dựa trên tài liệu đang chọn.";
     } else {
+      const statusInfo = documentStatusInfo(documentInfo);
       elements.selectedDocumentTitle.textContent =
         documentInfo.document_name || "Tài liệu không tên";
       elements.selectedDocumentMeta.textContent =
-        `${documentInfo.chunk_count} chunks · Câu trả lời chỉ dựa trên tài liệu này.`;
+        `${statusInfo.label} · ${documentInfo.chunk_count} chunks · Câu trả lời chỉ dựa trên tài liệu này.`;
     }
     updateChatAvailability();
   };
@@ -626,11 +730,18 @@
       chunks.className = "document-chunks";
       chunks.textContent = `${documentInfo.chunk_count} chunks`;
 
+      const statusInfo = documentStatusInfo(documentInfo);
+      const status = document.createElement("span");
+      status.className = `document-status is-${statusInfo.key}`;
+      status.textContent = statusInfo.label;
+      status.dataset.status = normalizeDocumentStatus(documentInfo) || "unknown";
+      status.dataset.statusKind = statusInfo.key;
+
       const index = document.createElement("span");
       index.className = "document-index";
       index.textContent = documentInfo.document_id.slice(0, 12);
 
-      button.append(name, chunks, index);
+      button.append(name, chunks, status, index);
       if (documentInfo.document_id === state.selectedDocumentId) {
         button.classList.add("is-selected");
         button.setAttribute("aria-pressed", "true");
@@ -649,6 +760,102 @@
       });
 
       elements.documentList.append(button);
+    }
+  };
+
+  const pollDocumentStatuses = async (generation) => {
+    if (
+      generation !== statusPollGeneration ||
+      !state.isAuthenticated ||
+      !activeUserId ||
+      statusPollInFlight ||
+      state.documentsStatus !== "ready" ||
+      state.isLoadingMore
+    ) {
+      return;
+    }
+    if (!hasPendingDocuments()) {
+      clearStatusPollTimer();
+      return;
+    }
+    clearStatusPollTimer();
+    statusPollInFlight = true;
+    const authContext = {
+      epoch: authEpoch,
+      userId: activeUserId,
+      bootstrap: false,
+    };
+    let pollFailed = false;
+    try {
+      const loadedPages = Math.max(1, state.documentsPagination.page || 1);
+      const incomingById = new Map();
+      for (let currentPage = 1; currentPage <= loadedPages; currentPage += 1) {
+        if (
+          generation !== statusPollGeneration ||
+          !isAuthContextCurrent(authContext)
+        ) {
+          return;
+        }
+        const payload = await requestJSON(
+          `/documents?page=${encodeURIComponent(currentPage)}&page_size=${DOCUMENTS_PAGE_SIZE}`,
+          {},
+          authContext
+        );
+        if (
+          generation !== statusPollGeneration ||
+          !isAuthContextCurrent(authContext)
+        ) {
+          return;
+        }
+        for (const documentInfo of dedupeDocuments(payload?.documents)) {
+          incomingById.set(documentInfo.document_id, documentInfo);
+        }
+      }
+      if (
+        generation !== statusPollGeneration ||
+        !isAuthContextCurrent(authContext)
+      ) {
+        return;
+      }
+      let changed = false;
+      state.documents = state.documents.map((existing) => {
+        const updated = incomingById.get(existing.document_id);
+        if (!updated) {
+          return existing;
+        }
+        if (
+          updated.status !== existing.status ||
+          updated.chunk_count !== existing.chunk_count ||
+          updated.searchable !== existing.searchable ||
+          updated.document_name !== existing.document_name
+        ) {
+          changed = true;
+        }
+        return { ...existing, ...updated };
+      });
+      statusPollErrors = 0;
+      if (changed) {
+        renderDocuments();
+        renderSelectedDocument();
+      }
+    } catch (error) {
+      if (
+        generation !== statusPollGeneration ||
+        !isAuthContextCurrent(authContext) ||
+        isAbortError(error) ||
+        isStaleAuthError(error)
+      ) {
+        return;
+      }
+      pollFailed = true;
+      statusPollErrors += 1;
+    } finally {
+      if (generation === statusPollGeneration) {
+        statusPollInFlight = false;
+        if (!pollFailed || hasPendingDocuments()) {
+          scheduleStatusPolling();
+        }
+      }
     }
   };
 
@@ -679,6 +886,7 @@
       state.isLoadingMore = true;
       setStatus(elements.documentsPaginationStatus, "");
     } else {
+      cancelStatusPolling();
       state.documentsStatus = "loading";
       state.documentsError = "";
       state.documentsPagination = {
@@ -737,6 +945,7 @@
       state.documentsStatus = "ready";
       renderDocuments();
       renderSelectedDocument();
+      scheduleStatusPolling();
       return true;
     } catch (error) {
       if (
@@ -770,6 +979,7 @@
       ) {
         state.isLoadingMore = false;
         renderDocuments();
+        scheduleStatusPolling();
       }
     }
   };
@@ -821,7 +1031,7 @@
     };
     state.isUploading = true;
     elements.uploadButton.disabled = true;
-    setStatus(elements.uploadStatus, "Đang tải lên và xử lý PDF...");
+    setStatus(elements.uploadStatus, "Đang tải lên PDF...");
     const formData = new FormData();
     formData.append("file", file);
 
@@ -853,7 +1063,7 @@
 
       const acceptedMessage =
         (payload && typeof payload.message === "string" && payload.message) ||
-        "Đã nạp tài liệu.";
+        "Đã nhận tài liệu.";
       const documentId =
         payload && typeof payload.document_id === "string" ? payload.document_id : null;
       setStatus(elements.uploadStatus, acceptedMessage, "success");
@@ -875,6 +1085,7 @@
       if (isAuthContextCurrent(authContext)) {
         state.isUploading = false;
         elements.uploadButton.disabled = !state.selectedFile || !state.isAuthenticated;
+        scheduleStatusPolling();
       }
     }
   };
@@ -955,13 +1166,21 @@
       setStatus(elements.chatStatus, "Hãy chọn một tài liệu trước khi hỏi.", "error");
       return;
     }
+    const documentInfo = selectedDocument();
+    if (!documentInfo || documentInfo.searchable !== true) {
+      setStatus(
+        elements.chatStatus,
+        "Tài liệu chưa sẵn sàng để hỏi. Vui lòng chờ xử lý xong.",
+        "error"
+      );
+      return;
+    }
 
     const authContext = {
       epoch: authEpoch,
       userId: activeUserId,
       bootstrap: false,
     };
-    const documentInfo = selectedDocument();
     const documentId = state.selectedDocumentId;
     state.isSending = true;
     state.history.push({ role: "user", content: question });

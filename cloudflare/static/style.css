@@ -194,6 +194,40 @@ h2 {
   white-space: nowrap;
 }
 
+.document-status {
+  grid-column: 1 / -1;
+  justify-self: start;
+  border-radius: 999px;
+  padding: 3px 8px;
+  color: var(--muted);
+  background: #eaf1ed;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.document-status.is-ready {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.document-status.is-queued,
+.document-status.is-running,
+.document-status.is-verifying {
+  color: #7a5200;
+  background: #fff5d9;
+}
+
+.document-status.is-failed {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.document-status.is-completed_empty {
+  color: #5b4b78;
+  background: #f1ecfa;
+}
+
 .document-index {
   color: var(--muted);
   font-size: 0.68rem;
@@ -283,6 +317,13 @@ h2 {
   font-size: 0.76rem;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.upload-hint {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.45;
 }
 
 .button {

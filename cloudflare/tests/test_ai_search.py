@@ -191,6 +191,261 @@ def test_upload_pdf_sends_multipart_metadata():
     assert "wait_for_completion" not in seen["parts"]
 
 
+def test_upload_missing_returned_metadata_does_not_use_local_fallback():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "id": "item-1",
+                    "status": "queued",
+                    "chunks_count": 0,
+                },
+            },
+        )
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id="11111111-1111-4111-8111-111111111111",
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.item_id == "item-1"
+    assert result.key == ""
+    assert result.document_id == ""
+    assert result.document_name == ""
+    assert result.metadata == {}
+    assert result.metadata_state == "invalid"
+    assert result.metadata_is_invalid is True
+
+
+def test_upload_null_returned_metadata_preserves_unavailable_state():
+    document_id = "11111111-1111-4111-8111-111111111111"
+    key = f"{document_id}-document.pdf"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "id": "item-1",
+                    "key": key,
+                    "status": "queued",
+                    "chunks_count": 0,
+                    "metadata": None,
+                },
+            },
+        )
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id=document_id,
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.item_id == "item-1"
+    assert result.key == key
+    assert result.status == "queued"
+    assert result.metadata is None
+    assert result.metadata_state == "null"
+    assert result.metadata_is_null is True
+    assert result.metadata_is_valid is False
+    assert result.metadata_is_invalid is False
+    assert result.document_id == ""
+    assert result.document_name == ""
+
+
+@pytest.mark.parametrize(
+    "bad_metadata",
+    [
+        pytest.param([], id="list"),
+        pytest.param("not-a-map", id="string"),
+        pytest.param(123, id="integer"),
+    ],
+)
+def test_upload_non_null_malformed_metadata_marks_invalid(bad_metadata):
+    document_id = "11111111-1111-4111-8111-111111111111"
+    key = f"{document_id}-document.pdf"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "id": "item-1",
+                    "key": key,
+                    "status": "queued",
+                    "chunks_count": 0,
+                    "metadata": bad_metadata,
+                },
+            },
+        )
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id=document_id,
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.status == "queued"
+    assert result.metadata == {}
+    assert result.metadata_state == "invalid"
+    assert result.metadata_is_invalid is True
+    assert result.document_id == ""
+    assert result.document_name == ""
+
+
+def test_upload_diagnostic_response_shape_log_is_sanitized(capsys):
+    document_id = "11111111-1111-4111-8111-111111111111"
+    metadata = {
+        "document_id": document_id,
+        "document_name": "report.pdf",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "id": "item-1",
+                    "key": f"{document_id}-document.pdf",
+                    "status": "queued",
+                    "chunks_count": 0,
+                    "metadata": metadata,
+                },
+            },
+        )
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id=document_id,
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.status == "queued"
+    output = capsys.readouterr().out
+    prefix = "[rag-upload-diag] "
+    events = [
+        json.loads(line[len(prefix):])
+        for line in output.splitlines()
+        if line.startswith(prefix)
+    ]
+    shape = next(
+        event
+        for event in events
+        if event["event"] == "provider_upload_response_received"
+    )
+    assert shape["document_id"] == document_id
+    assert shape["result_is_dict"] is True
+    assert shape["result_has_id"] is True
+    assert shape["result_has_key"] is True
+    assert shape["result_has_status"] is True
+    assert shape["result_has_chunks_count"] is True
+    assert shape["result_has_metadata"] is True
+    assert shape["metadata_is_dict"] is True
+    assert shape["metadata_is_null"] is False
+    assert shape["metadata_state"] == "valid"
+    assert shape["metadata_has_document_id"] is True
+    assert shape["metadata_has_document_name"] is True
+    assert TOKEN not in output
+    assert "report.pdf" not in output
+
+
+def test_upload_completed_with_zero_chunks_is_not_searchable():
+    document_id = "11111111-1111-4111-8111-111111111111"
+    metadata = {
+        "document_id": document_id,
+        "document_name": "report.pdf",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=upload_payload(
+                f"{document_id}-document.pdf",
+                metadata,
+                status="completed",
+                chunks_count=0,
+            ),
+        )
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id=document_id,
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.status == "completed"
+    assert result.chunk_count == 0
+    assert result.searchable is False
+    assert result.retrieval_ready is False
+
+
+@pytest.mark.parametrize(
+    "status_value",
+    [pytest.param(None, id="missing-status"), pytest.param("mystery", id="unknown-status")],
+)
+def test_upload_missing_or_unknown_status_fails_closed(status_value):
+    document_id = "11111111-1111-4111-8111-111111111111"
+    key = f"{document_id}-document.pdf"
+    metadata = {
+        "document_id": document_id,
+        "document_name": "report.pdf",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = upload_payload(key, metadata)
+        result = payload["result"]
+        if status_value is None:
+            result.pop("status", None)
+        else:
+            result["status"] = status_value
+        return httpx.Response(200, json=payload)
+
+    result = run_with_client(
+        handler,
+        lambda client: client.upload_item(
+            "report.pdf",
+            PDF_BYTES,
+            document_id=document_id,
+            document_name="report.pdf",
+        ),
+    )
+
+    assert result.item_id == "item-1"
+    assert result.key == key
+    assert result.document_id == document_id
+    assert result.document_name == "report.pdf"
+    assert result.metadata == metadata
+    assert result.status == "error"
+    assert result.searchable is False
+    assert result.retrieval_ready is False
+
+
 def test_duplicate_filenames_get_distinct_keys():
     calls: list[tuple[str, str]] = []
 
@@ -402,6 +657,29 @@ def test_list_items_supports_pagination_and_status_filter():
     assert page.items[0].document_id == "doc-2"
     assert page.items[0].chunks_count == 4
     assert page[0]["document_id"] == "doc-2"
+
+
+def test_list_items_completed_zero_chunks_is_not_searchable():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=list_payload(
+                [item_payload("doc-zero", "completed", 0)],
+                page=1,
+                per_page=50,
+                total_count=1,
+            ),
+        )
+
+    page = run_with_client(
+        handler,
+        lambda client: client.list_items(page=1, per_page=50),
+    )
+
+    assert len(page) == 1
+    assert page.items[0].status == "completed"
+    assert page.items[0].chunks_count == 0
+    assert page.items[0].searchable is False
 
 
 def test_list_documents_paginates_and_marks_only_completed_searchable():
@@ -817,6 +1095,59 @@ def test_network_error_is_safe():
     error = run_with_client(handler, action)
     assert "kết nối" in str(error).lower()
     assert TOKEN not in str(error)
+
+
+@pytest.mark.parametrize(
+    ("retry_after_header", "expected_retry_after"),
+    [
+        ("60", "60"),
+        ("0", "0"),
+        ("not-a-number", None),
+        ("-1", None),
+        ("1e3", None),
+    ],
+)
+def test_upload_http_429_is_definitive_rejection_with_retry_after(
+    retry_after_header, expected_retry_after
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"Retry-After": retry_after_header},
+            json={
+                "success": False,
+                "errors": [
+                    {
+                        "code": 7095,
+                        "message": "item_write_rate_limited",
+                    }
+                ],
+            },
+        )
+
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchRejectedError) as exc_info:
+            await client.upload_item("report.pdf", PDF_BYTES)
+        return exc_info.value
+
+    error = run_with_client(handler, action)
+    assert not isinstance(error, AISearchUnavailableError)
+    assert error.status_code == 429
+    assert error.retry_after == expected_retry_after
+    assert TOKEN not in str(error)
+
+
+def test_safe_retry_after_ignores_unicode_digits():
+    class FakeResponse:
+        headers = {"retry-after": "²"}
+
+    assert "²".isdigit() is True
+    assert AISearchClient._safe_retry_after(FakeResponse()) is None
+
+    class MixedUnicodeResponse:
+        headers = {"retry-after": "12²"}
+
+    assert AISearchClient._safe_retry_after(MixedUnicodeResponse()) is None
 
 
 @pytest.mark.parametrize(

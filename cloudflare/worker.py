@@ -9,6 +9,7 @@ và ánh xạ lỗi sang HTTP an toàn.
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+import json
 import time
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -23,6 +24,7 @@ from ai_search import (
     AISearchConfigError,
     AISearchError,
     AISearchRejectedError,
+    AISearchUnavailableError,
     PDFValidationError,
     UploadedItem,
     validate_pdf,
@@ -347,6 +349,113 @@ _TERMINAL_INDEXING_DETAIL = (
     "Cloudflare AI Search không thể lập chỉ mục tài liệu."
 )
 
+_UPLOAD_DIAG_PREFIX = "[rag-upload-diag]"
+
+
+def _upload_diag(event: str, document_id: str, **fields: object) -> None:
+    """Ghi log chẩn đoán upload có cấu trúc, chỉ gồm trường an toàn."""
+    payload: dict[str, object] = {
+        "event": event,
+        "document_id": document_id,
+    }
+    for key, value in fields.items():
+        if value is None or isinstance(value, (str, int, bool)):
+            payload[key] = value
+        else:
+            payload[key] = str(value)
+    try:
+        print(
+            f"{_UPLOAD_DIAG_PREFIX} "
+            + json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+        )
+    except Exception:
+        pass
+
+
+def _safe_diag_code(value: object) -> object | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if (
+            text
+            and len(text) <= 64
+            and text.isascii()
+            and all(char.isalnum() or char in "._:-" for char in text)
+        ):
+            return text
+    return None
+
+
+def _upload_exception_fields(exc: BaseException) -> dict[str, object]:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, bool) or not isinstance(status_code, int):
+        status_code = None
+    return {
+        "exception_class": type(exc).__name__,
+        "status_code": status_code,
+        "error_code": _safe_diag_code(getattr(exc, "error_code", None)),
+        "reason_code": _safe_diag_code(getattr(exc, "reason_code", None)),
+    }
+
+
+def _upload_validation_fields(item, record) -> dict[str, object]:
+    metadata = item.metadata if isinstance(item.metadata, Mapping) else {}
+    return {
+        "metadata_state": getattr(item, "metadata_state", "valid"),
+        "item_id_present": (
+            isinstance(item.item_id, str) and bool(item.item_id.strip())
+        ),
+        "key_match": item.key == build_registry_item_key(record.document_id),
+        "document_id_match": item.document_id == record.document_id,
+        "document_name_match": item.document_name == record.document_name,
+        "metadata_document_id_match": (
+            metadata.get("document_id") == record.document_id
+        ),
+        "metadata_document_name_match": (
+            metadata.get("document_name") == record.document_name
+        ),
+        "metadata_filterable": item.document_id_filterable is True,
+        "status": item.status,
+        "chunk_count": item.chunk_count,
+    }
+
+
+async def _revoke_with_diag(
+    registry,
+    access_token: str,
+    identity: object,
+    document_id: str,
+    *,
+    reason_code: str,
+) -> None:
+    try:
+        await _revoke_confirmed(
+            registry, access_token, identity, document_id
+        )
+    except Exception:
+        _upload_diag(
+            "registry_decision",
+            document_id,
+            decision="revoke_failed",
+            reason_code=reason_code,
+        )
+        raise
+    _upload_diag(
+        "registry_decision",
+        document_id,
+        decision="revoked",
+        reason_code=reason_code,
+    )
+
+
 def _invalid_token_http() -> HTTPException:
     return HTTPException(
         status_code=401,
@@ -558,17 +667,48 @@ async def _resolve_upload_item(ai_client, record):
     missing và mismatch tới deadline nhưng chỉ chấp nhận state ok (đúng key,
     document_id, document_name và document_id filterable).
     """
+    _upload_diag(
+        "verification_started",
+        record.document_id,
+        window_seconds=_UPLOAD_VERIFY_WINDOW_SECONDS,
+    )
     deadline = _upload_verify_now() + _UPLOAD_VERIFY_WINDOW_SECONDS
     delay = _UPLOAD_VERIFY_INITIAL_DELAY_SECONDS
     last_error: Exception | None = None
+    attempt = 0
     while True:
         remaining = deadline - _upload_verify_now()
         if remaining <= 0:
             break
+        attempt += 1
         item, state, exc = await _inspect_verified_item(
             ai_client, record, timeout=remaining
         )
         deadline_expired = _upload_verify_now() >= deadline
+        if state == "ok" and not deadline_expired:
+            outcome = "found"
+        elif state == "unavailable":
+            outcome = "lookup_unavailable"
+        else:
+            outcome = "not_found"
+        _upload_diag(
+            "verification_outcome",
+            record.document_id,
+            attempt=attempt,
+            outcome=outcome,
+            lookup_state=state,
+            deadline_expired=deadline_expired,
+            **(
+                _upload_exception_fields(exc)
+                if exc is not None
+                else {
+                    "exception_class": None,
+                    "status_code": None,
+                    "error_code": None,
+                    "reason_code": None,
+                }
+            ),
+        )
         if state == "ok" and not deadline_expired:
             return item
         last_error = exc
@@ -598,6 +738,20 @@ def _uploaded_item_from_verified(item, record) -> UploadedItem:
         chunk_count=item.chunks_count,
         metadata=dict(metadata),
         warnings=list(getattr(item, "warnings", []) or []),
+    )
+
+
+def _pending_verification_item(record) -> UploadedItem:
+    """Trạng thái trung gian khi upload mơ hồ và item chưa xuất hiện."""
+    return UploadedItem(
+        document_id=record.document_id,
+        document_name=record.document_name,
+        item_id="",
+        key=build_registry_item_key(record.document_id),
+        status="verifying",
+        chunk_count=0,
+        metadata={},
+        warnings=[],
     )
 
 
@@ -658,10 +812,17 @@ def _authorized_chunks(chunks: list, document_id: str) -> list:
 
 
 def _uploaded_item_matches(item: UploadedItem, record) -> bool:
+    metadata = item.metadata if isinstance(item.metadata, Mapping) else {}
     return (
-        item.document_id == record.document_id
+        getattr(item, "metadata_state", "valid") == "valid"
+        and isinstance(item.item_id, str)
+        and bool(item.item_id.strip())
+        and item.document_id == record.document_id
         and item.key == build_registry_item_key(record.document_id)
         and item.document_name == record.document_name
+        and metadata.get("document_id") == record.document_id
+        and metadata.get("document_name") == record.document_name
+        and item.document_id_filterable is True
     )
 
 
@@ -715,6 +876,11 @@ def _upload_message(item: UploadedItem) -> str:
     """Thông báo trung thực về trạng thái index, không hứa hẹn quá mức."""
     if item.status == "completed" and item.retrieval_ready:
         return f"Đã xử lý {item.document_name}."
+    if item.status == "verifying":
+        return (
+            f"Đã nhận {item.document_name}; "
+            "tài liệu đang được xác minh trên Cloudflare AI Search."
+        )
     if item.status in {"queued", "running"}:
         return (
             f"Đã tải lên {item.document_name}; "
@@ -822,10 +988,15 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
         record = await registry.create_document(access_token, document_name)
         _ensure_owned_record(record, identity)
         expected_key = build_registry_item_key(record.document_id)
+        failure_reason = "http_error"
+        pending_reason_code = "ambiguous_pending_verification"
+        _upload_diag("upload_started", record.document_id)
         try:
             async with AISearchClient.from_env(env) as client:
                 item = None
                 verified = None
+                pending_verification = False
+                item_source = "provider_upload"
                 try:
                     item = await client.upload_item(
                         filename,
@@ -833,102 +1004,343 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
                         document_id=record.document_id,
                         item_key=expected_key,
                         document_name=record.document_name,
-                        wait_for_completion=True,
+                    )
+                    _upload_diag(
+                        "provider_upload_returned",
+                        record.document_id,
+                        item_id_present=(
+                            isinstance(item.item_id, str)
+                            and bool(item.item_id.strip())
+                        ),
+                        key_present=bool(item.key),
+                        document_id_present=bool(item.document_id),
+                        document_name_present=bool(item.document_name),
+                        metadata_present=(
+                            isinstance(item.metadata, Mapping)
+                            and bool(item.metadata)
+                        ),
+                        metadata_state=getattr(
+                            item, "metadata_state", "valid"
+                        ),
+                        status=item.status,
+                        chunk_count=item.chunk_count,
                     )
                 except AISearchRejectedError as exc:
+                    _upload_diag(
+                        "provider_upload_exception",
+                        record.document_id,
+                        **_upload_exception_fields(exc),
+                    )
+                    if getattr(exc, "status_code", None) == 429:
+                        retry_after = getattr(exc, "retry_after", None)
+                        headers = None
+                        if (
+                            isinstance(retry_after, str)
+                            and retry_after
+                            and retry_after.isascii()
+                            and retry_after.isdigit()
+                            and len(retry_after) <= 10
+                        ):
+                            headers = {
+                                "Retry-After": str(int(retry_after))
+                            }
+                        failure_reason = "provider_429"
+                        _upload_diag(
+                            "final_decision",
+                            record.document_id,
+                            http_status=429,
+                            decision="rejected_429",
+                            reason_code=failure_reason,
+                        )
+                        raise HTTPException(
+                            status_code=429,
+                            detail=(
+                                "Cloudflare AI Search đang giới hạn tần suất "
+                                "hoặc hạn mức tải lên. Vui lòng thử lại sau."
+                            ),
+                            headers=headers,
+                        ) from exc
+                    failure_reason = "provider_rejected"
+                    _upload_diag(
+                        "final_decision",
+                        record.document_id,
+                        http_status=502,
+                        decision="rejected",
+                        reason_code=failure_reason,
+                    )
                     raise HTTPException(
                         status_code=502,
                         detail=(
                             "Không thể tải tài liệu lên Cloudflare AI Search."
                         ),
                     ) from exc
-                except AISearchError as exc:
+                except AISearchUnavailableError as exc:
+                    _upload_diag(
+                        "provider_upload_exception",
+                        record.document_id,
+                        **_upload_exception_fields(exc),
+                    )
                     # Timeout/mất kết nối/phản hồi mơ hồ: tra cứu exact key
-                    # trước khi quyết định thu hồi hay tiếp tục.
-                    verified = await _resolve_upload_item(client, record)
+                    # trong cửa sổ giới hạn; nếu chưa thấy item thì giữ
+                    # ownership ở trạng thái chờ xác minh thay vì thu hồi.
+                    try:
+                        verified = await _resolve_upload_item(client, record)
+                    except HTTPException as verify_exc:
+                        if verify_exc.status_code != 503:
+                            raise
+                        verified = None
                     if verified is None:
-                        raise HTTPException(
-                            status_code=502,
-                            detail=_UPLOAD_VERIFICATION_DETAIL,
-                        ) from exc
-                    if _is_terminal_ai_search_status(verified.status):
-                        raise HTTPException(
-                            status_code=502,
-                            detail=_TERMINAL_INDEXING_DETAIL,
-                        ) from exc
-                    item = _uploaded_item_from_verified(verified, record)
-
-                if not item.document_id_filterable:
-                    raise HTTPException(
-                        status_code=502,
-                        detail=_UPLOAD_VERIFICATION_DETAIL,
-                    )
-                if _is_terminal_ai_search_status(item.status):
-                    raise HTTPException(
-                        status_code=502,
-                        detail=_TERMINAL_INDEXING_DETAIL,
-                    )
-                if not _uploaded_item_matches(item, record):
-                    raise HTTPException(
-                        status_code=502,
-                        detail=_UPLOAD_VERIFICATION_DETAIL,
-                    )
-                if verified is None:
-                    verified = await _resolve_upload_item(client, record)
-                    if verified is None:
-                        raise HTTPException(
-                            status_code=502,
-                            detail=_UPLOAD_VERIFICATION_DETAIL,
+                        pending_verification = True
+                        item = _pending_verification_item(record)
+                        item_source = "pending_verification"
+                    elif _is_terminal_ai_search_status(verified.status):
+                        failure_reason = "terminal_indexing_status"
+                        _upload_diag(
+                            "final_decision",
+                            record.document_id,
+                            http_status=502,
+                            decision="rejected",
+                            reason_code=failure_reason,
                         )
-                    if _is_terminal_ai_search_status(verified.status):
                         raise HTTPException(
                             status_code=502,
                             detail=_TERMINAL_INDEXING_DETAIL,
+                        ) from exc
+                    else:
+                        item = _uploaded_item_from_verified(verified, record)
+                        item_source = "verified_lookup"
+                except AISearchError as exc:
+                    _upload_diag(
+                        "provider_upload_exception",
+                        record.document_id,
+                        **_upload_exception_fields(exc),
+                    )
+                    # Phản hồi provider malformed: fail closed và thu hồi.
+                    failure_reason = "malformed_provider_response"
+                    _upload_diag(
+                        "final_decision",
+                        record.document_id,
+                        http_status=502,
+                        decision="rejected",
+                        reason_code=failure_reason,
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail=_UPLOAD_VERIFICATION_DETAIL,
+                    ) from exc
+
+                provider_metadata_state = getattr(
+                    item, "metadata_state", "valid"
+                )
+                metadata_null_pending = (
+                    not pending_verification
+                    and provider_metadata_state == "null"
+                    and item.status in {"queued", "running", "completed"}
+                    and not _is_terminal_ai_search_status(item.status)
+                    and isinstance(item.item_id, str)
+                    and bool(item.item_id.strip())
+                    and item.key == expected_key
+                )
+                if metadata_null_pending:
+                    _upload_diag(
+                        "item_validation",
+                        record.document_id,
+                        source="provider_metadata_null",
+                        pending_verification=True,
+                        validation_passed=False,
+                        **_upload_validation_fields(item, record),
+                    )
+                    pending_verification = True
+                    pending_reason_code = "provider_metadata_null"
+                    item = _pending_verification_item(record)
+                    item_source = "provider_metadata_null"
+                elif (
+                    not pending_verification
+                    and provider_metadata_state == "invalid"
+                    and not _is_terminal_ai_search_status(item.status)
+                ):
+                    _upload_diag(
+                        "item_validation",
+                        record.document_id,
+                        source=item_source,
+                        pending_verification=False,
+                        validation_passed=False,
+                        **_upload_validation_fields(item, record),
+                    )
+                    failure_reason = "invalid_provider_metadata"
+                    _upload_diag(
+                        "final_decision",
+                        record.document_id,
+                        http_status=502,
+                        decision="rejected",
+                        reason_code=failure_reason,
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail=_UPLOAD_VERIFICATION_DETAIL,
+                    )
+                else:
+                    validation_passed = _uploaded_item_matches(item, record)
+                    _upload_diag(
+                        "item_validation",
+                        record.document_id,
+                        source=item_source,
+                        pending_verification=pending_verification,
+                        validation_passed=validation_passed,
+                        **_upload_validation_fields(item, record),
+                    )
+                if not pending_verification:
+                    if _is_terminal_ai_search_status(item.status):
+                        failure_reason = "terminal_indexing_status"
+                        _upload_diag(
+                            "final_decision",
+                            record.document_id,
+                            http_status=502,
+                            decision="rejected",
+                            reason_code=failure_reason,
+                        )
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_TERMINAL_INDEXING_DETAIL,
+                        )
+                    if not validation_passed:
+                        failure_reason = "item_validation_failed"
+                        _upload_diag(
+                            "final_decision",
+                            record.document_id,
+                            http_status=502,
+                            decision="rejected",
+                            reason_code=failure_reason,
+                        )
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_UPLOAD_VERIFICATION_DETAIL,
                         )
         except HTTPException:
-            await _revoke_confirmed(
-                registry, access_token, identity, record.document_id
+            await _revoke_with_diag(
+                registry,
+                access_token,
+                identity,
+                record.document_id,
+                reason_code=failure_reason,
             )
             raise
         except AISearchConfigError as exc:
+            failure_reason = "ai_search_config_error"
+            _upload_diag(
+                "final_decision",
+                record.document_id,
+                http_status=503,
+                decision="config_error",
+                reason_code=failure_reason,
+            )
             http_error = HTTPException(
                 status_code=503,
                 detail="AI Search chưa được cấu hình trên Worker.",
             )
-            await _revoke_confirmed(
-                registry, access_token, identity, record.document_id
+            await _revoke_with_diag(
+                registry,
+                access_token,
+                identity,
+                record.document_id,
+                reason_code=failure_reason,
             )
             raise http_error from exc
         except PDFValidationError as exc:
+            failure_reason = "pdf_validation_failed"
+            _upload_diag(
+                "final_decision",
+                record.document_id,
+                http_status=400,
+                decision="validation_error",
+                reason_code=failure_reason,
+            )
             http_error = HTTPException(status_code=400, detail=str(exc))
-            await _revoke_confirmed(
-                registry, access_token, identity, record.document_id
+            await _revoke_with_diag(
+                registry,
+                access_token,
+                identity,
+                record.document_id,
+                reason_code=failure_reason,
             )
             raise http_error from exc
         except Exception as exc:
+            failure_reason = "unexpected_exception"
+            _upload_diag(
+                "upload_unexpected_exception",
+                record.document_id,
+                exception_class=type(exc).__name__,
+            )
+            _upload_diag(
+                "final_decision",
+                record.document_id,
+                http_status=502,
+                decision="error",
+                reason_code=failure_reason,
+            )
             http_error = HTTPException(
                 status_code=502,
                 detail=_UPLOAD_VERIFICATION_DETAIL,
             )
-            await _revoke_confirmed(
-                registry, access_token, identity, record.document_id
+            await _revoke_with_diag(
+                registry,
+                access_token,
+                identity,
+                record.document_id,
+                reason_code=failure_reason,
             )
             raise http_error from exc
 
-    return {
-        "message": _upload_message(item),
-        "document_id": record.document_id,
-        "document_name": record.document_name,
-        "status": item.status,
-        "chunk_count": item.chunk_count,
-        "searchable": item.searchable,
-        "retrieval_ready": item.retrieval_ready,
-        "document_id_filterable": item.document_id_filterable,
-        "warnings": [warning.to_dict() for warning in item.warnings],
-        "document_id_warnings": [
-            warning.to_dict() for warning in item.document_id_warnings
-        ],
-    }
+    response_status = (
+        202 if item.status in {"verifying", "queued", "running"} else 200
+    )
+    final_reason = (
+        pending_reason_code
+        if pending_verification
+        else (
+            "upload_accepted_pending"
+            if response_status == 202
+            else "upload_completed"
+        )
+    )
+    _upload_diag(
+        "final_decision",
+        record.document_id,
+        http_status=response_status,
+        decision=(
+            "verifying_pending"
+            if pending_verification
+            else ("accepted_pending" if response_status == 202 else "accepted")
+        ),
+        reason_code=final_reason,
+    )
+    _upload_diag(
+        "registry_decision",
+        record.document_id,
+        decision="kept_active",
+        reason_code=final_reason,
+    )
+    return JSONResponse(
+        status_code=response_status,
+        content={
+            "message": _upload_message(item),
+            "document_id": record.document_id,
+            "document_name": record.document_name,
+            "status": item.status,
+            "chunk_count": item.chunk_count,
+            "searchable": False if pending_verification else item.searchable,
+            "retrieval_ready": (
+                False if pending_verification else item.retrieval_ready
+            ),
+            "document_id_filterable": (
+                False if pending_verification else item.document_id_filterable
+            ),
+            "warnings": [warning.to_dict() for warning in item.warnings],
+            "document_id_warnings": [
+                warning.to_dict() for warning in item.document_id_warnings
+            ],
+        },
+    )
 
 
 @app.get("/documents")
@@ -943,8 +1355,8 @@ async def documents(
 ):
     """Liệt kê document thuộc người dùng theo trang giới hạn.
 
-    Mỗi trang chỉ kiểm tra tối đa ``MAX_DOCUMENTS_PAGE_SIZE`` (50) dòng
-    registry bằng exact-key lookup tuần tự, có pagination rõ ràng.
+    Mỗi trang dùng một truy vấn batch AI Search theo đúng danh sách
+    document_id thuộc registry của người dùng đã xác thực.
     """
     env = _worker_env(request)
     identity, access_token = await _authenticated_request(request, env)
@@ -977,22 +1389,30 @@ async def documents(
             "pagination": pagination,
         }
 
-    documents: list[dict[str, object]] = []
+    rows_by_id = {row.document_id: row for row in active_rows}
+    items_by_document_id = {}
     try:
         async with AISearchClient.from_env(env) as client:
-            for row in active_rows:
-                item = await _resolve_verified_item(client, row)
-                if item is None:
-                    continue
-                documents.append(
-                    {
-                        "document_id": row.document_id,
-                        "document_name": row.document_name,
-                        "chunk_count": item.chunks_count,
-                        "status": item.status,
-                        "searchable": item.searchable,
+            item_page = await client.list_items(
+                page=1,
+                per_page=MAX_DOCUMENTS_PAGE_SIZE,
+                metadata_filter={
+                    "document_id": {
+                        "$in": [row.document_id for row in active_rows]
                     }
-                )
+                },
+                source="builtin",
+            )
+        for item in item_page.items:
+            item_document_id = getattr(item, "document_id", None)
+            if not isinstance(item_document_id, str):
+                continue
+            row = rows_by_id.get(item_document_id)
+            if row is None:
+                continue
+            if not _item_metadata_matches(item, row):
+                continue
+            items_by_document_id.setdefault(item_document_id, item)
     except AISearchConfigError as exc:
         raise HTTPException(
             status_code=503,
@@ -1003,6 +1423,35 @@ async def documents(
             status_code=502,
             detail="Không thể lấy danh sách tài liệu từ Cloudflare AI Search.",
         ) from exc
+
+    documents: list[dict[str, object]] = []
+    for row in active_rows:
+        item = items_by_document_id.get(row.document_id)
+        if item is None:
+            documents.append(
+                {
+                    "document_id": row.document_id,
+                    "document_name": row.document_name,
+                    "chunk_count": 0,
+                    "status": "verifying",
+                    "searchable": False,
+                }
+            )
+            continue
+        searchable = (
+            item.status == "completed"
+            and _item_filterable(item)
+            and item.chunks_count > 0
+        )
+        documents.append(
+            {
+                "document_id": row.document_id,
+                "document_name": row.document_name,
+                "chunk_count": item.chunks_count,
+                "status": item.status,
+                "searchable": searchable,
+            }
+        )
     return {
         "documents": documents,
         "total": len(documents),

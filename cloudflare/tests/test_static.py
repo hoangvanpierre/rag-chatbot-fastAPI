@@ -1550,6 +1550,718 @@ const documentIds = (harness) =>
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+def test_frontend_async_indexing_polling_and_chat_readiness():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const source = fs.readFileSync(process.env.APP_JS_PATH, "utf8");
+
+class FakeClassList {
+  constructor(element) {
+    this.element = element;
+    this.values = new Set();
+  }
+  add(...names) {
+    names.forEach((name) => this.values.add(name));
+    this.element._className = [...this.values].join(" ");
+  }
+  remove(...names) {
+    names.forEach((name) => this.values.delete(name));
+    this.element._className = [...this.values].join(" ");
+  }
+  toggle(name, force) {
+    const enabled = force === undefined ? !this.values.has(name) : Boolean(force);
+    if (enabled) this.values.add(name); else this.values.delete(name);
+    this.element._className = [...this.values].join(" ");
+    return enabled;
+  }
+  contains(name) {
+    return this.values.has(name);
+  }
+}
+
+class FakeElement {
+  constructor(id = "", tag = "div") {
+    this.id = id;
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attributes = {};
+    this.listeners = {};
+    this._className = "";
+    this.classList = new FakeClassList(this);
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.textContent = "";
+    this.style = {};
+    this.dataset = {};
+    this.files = [];
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this._parent = null;
+  }
+  get className() { return this._className; }
+  set className(value) {
+    this._className = String(value);
+    this.classList.values = new Set(this._className.split(/\s+/).filter(Boolean));
+  }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name]; }
+  addEventListener(type, callback) {
+    (this.listeners[type] = this.listeners[type] || []).push(callback);
+  }
+  dispatch(type, event = {}) {
+    for (const callback of this.listeners[type] || []) callback(event);
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      node._parent = this;
+      this.children.push(node);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.append(...nodes);
+  }
+  remove() {
+    if (this._parent) {
+      this._parent.children = this._parent.children.filter((item) => item !== this);
+    }
+  }
+  querySelector(selector) {
+    if (selector.startsWith(".")) {
+      const target = selector.slice(1);
+      return this.children.find((item) => item.classList.contains(target)) || null;
+    }
+    return null;
+  }
+  requestSubmit() {
+    this.dispatch("submit", { preventDefault() {} });
+  }
+}
+
+const ids = [...new Set(
+  [...source.matchAll(/document\.getElementById\("([^"]+)"\)/g)].map((match) => match[1])
+)];
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+const response = (status, payload) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => payload,
+});
+const config = {
+  supabase_url: "https://project.supabase.co",
+  supabase_publishable_key: "sb_publishable_test_public_key_1234567890",
+};
+const sessionA = { access_token: "token-a", user: { id: "user-a", email: "a@example.com" } };
+const sessionB = { access_token: "token-b", user: { id: "user-b", email: "b@example.com" } };
+const docQueued = {
+  document_id: "doc-q",
+  document_name: "queued.pdf",
+  chunk_count: 0,
+  status: "queued",
+  searchable: false,
+};
+const docRunning = {
+  document_id: "doc-q",
+  document_name: "queued.pdf",
+  chunk_count: 0,
+  status: "running",
+  searchable: false,
+};
+const docVerifying = {
+  document_id: "doc-q",
+  document_name: "queued.pdf",
+  chunk_count: 0,
+  status: "verifying",
+  searchable: false,
+};
+const docCompletedEmpty = {
+  document_id: "doc-q",
+  document_name: "queued.pdf",
+  chunk_count: 0,
+  status: "completed",
+  searchable: false,
+};
+const docReady = {
+  document_id: "doc-q",
+  document_name: "queued.pdf",
+  chunk_count: 3,
+  status: "completed",
+  searchable: true,
+};
+const docBReady = {
+  document_id: "doc-b",
+  document_name: "b.pdf",
+  chunk_count: 2,
+  status: "completed",
+  searchable: true,
+};
+
+const makeHarness = async () => {
+  const byId = {};
+  for (const id of ids) byId[id] = new FakeElement(id);
+  const document = {
+    getElementById: (id) => byId[id] || null,
+    createElement: (tag) => new FakeElement("", tag),
+  };
+  const timers = new Map();
+  let nextTimerId = 1;
+  const calls = [];
+  let fetchHandler = async (url) => {
+    if (url === "/api/auth/config") return response(200, config);
+    throw new Error("unexpected fetch " + url);
+  };
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, options });
+    return fetchHandler(url, options);
+  };
+  let session = null;
+  let authCallback = null;
+  const client = {
+    auth: {
+      getSession: async () => ({ data: { session }, error: null }),
+      onAuthStateChange: (callback) => {
+        authCallback = callback;
+        return { data: { subscription: { unsubscribe() {} } } };
+      },
+      signInWithPassword: async () => ({ data: { session: null }, error: null }),
+      signUp: async () => ({ data: { session: null }, error: null }),
+      signOut: async () => {
+        session = null;
+        return { error: null };
+      },
+    },
+    __setSession(value) { session = value; },
+    __emit(event, value) { if (authCallback) authCallback(event, value); },
+  };
+  const window = {
+    location: { origin: "https://app.test", reload() {} },
+    supabase: { createClient: () => client },
+  };
+  const context = {
+    window,
+    document,
+    fetch,
+    Headers,
+    FormData,
+    AbortController,
+    setTimeout: (callback, delay = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { callback, delay: Number(delay) || 0 });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+    console,
+  };
+  vm.runInNewContext(source, context);
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 80; i += 1) {
+      await Promise.resolve();
+    }
+  };
+  const runDueTimers = async (predicate) => {
+    let ran = false;
+    while (true) {
+      let found = null;
+      for (const [id, timer] of timers) {
+        if (!predicate(timer)) continue;
+        if (!found || timer.delay < found.timer.delay) {
+          found = { id, timer };
+        }
+      }
+      if (!found) break;
+      timers.delete(found.id);
+      found.timer.callback();
+      ran = true;
+      await flushMicrotasks();
+    }
+    return ran;
+  };
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) {
+      await flushMicrotasks();
+      const ran = await runDueTimers((timer) => timer.delay === 0);
+      if (!ran) break;
+    }
+    await flushMicrotasks();
+  };
+  const delayedTimers = () =>
+    [...timers.values()].filter((timer) => timer.delay > 0).map((timer) => timer.delay);
+  const runNextDelayedTimer = async () => {
+    let found = null;
+    for (const [id, timer] of timers) {
+      if (timer.delay <= 0) continue;
+      if (!found || timer.delay < found.timer.delay) {
+        found = { id, timer };
+      }
+    }
+    if (!found) return null;
+    timers.delete(found.id);
+    found.timer.callback();
+    await flushMicrotasks();
+    return found.timer.delay;
+  };
+  await flush();
+  return {
+    byId,
+    calls,
+    client,
+    flush,
+    flushMicrotasks,
+    delayedTimers,
+    runNextDelayedTimer,
+    setFetchHandler(handler) { fetchHandler = handler; },
+    documentStatuses() {
+      return byId["document-list"].children.map((item) => {
+        const status = item.children.find((child) => child.classList.contains("document-status"));
+        return {
+          id: item.dataset.documentId,
+          text: status ? status.textContent : "",
+          kind: status ? status.dataset.statusKind : "",
+        };
+      });
+    },
+    documentIds() {
+      return byId["document-list"].children.map((item) => item.dataset.documentId);
+    },
+  };
+};
+
+const signIn = async (harness, session) => {
+  harness.client.__setSession(session);
+  harness.client.__emit("SIGNED_IN", session);
+  await harness.flush();
+};
+
+(async () => {
+  // 1. Pending document polls through queued -> running -> completed without chunks.
+  {
+    const harness = await makeHarness();
+    let documentCalls = 0;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        if (documentCalls === 1) {
+          return response(200, {
+            documents: [docQueued],
+            total: 1,
+            pagination: { page: 1, page_size: 50, has_more: true, next_page: 2 },
+          });
+        }
+        if (documentCalls === 2) {
+          return response(200, {
+            documents: [docRunning],
+            total: 1,
+            pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+          });
+        }
+        return response(200, {
+          documents: [docCompletedEmpty],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+
+    await signIn(harness, sessionA);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Đang xếp hàng", kind: "queued" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, true);
+    assert.strictEqual(harness.byId["send-button"].disabled, true);
+    assert.strictEqual(harness.byId["load-more-button"].hidden, false);
+
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    assert.strictEqual(documentCalls, 2);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Đang xử lý", kind: "running" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, true);
+    assert.strictEqual(harness.byId["load-more-button"].hidden, false);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    assert.strictEqual(documentCalls, 3);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Hoàn tất nhưng chưa có chunk tìm kiếm", kind: "completed_empty" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, true);
+    assert.strictEqual(harness.byId["send-button"].disabled, true);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+  }
+
+  // 2. Ready document enables chat and stops polling.
+  {
+    const harness = await makeHarness();
+    let documentCalls = 0;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        return response(200, {
+          documents: [documentCalls === 1 ? docVerifying : docReady],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+
+    await signIn(harness, sessionA);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Đang xác minh", kind: "verifying" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, true);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+
+    await harness.runNextDelayedTimer();
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Sẵn sàng", kind: "ready" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, false);
+    assert.strictEqual(harness.byId["send-button"].disabled, false);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+  }
+
+  // 2b. Terminal indexing failures are displayed clearly and do not poll.
+  {
+    const harness = await makeHarness();
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        return response(200, {
+          documents: [{
+            document_id: "doc-failed",
+            document_name: "failed.pdf",
+            chunk_count: 0,
+            status: "error",
+            searchable: false,
+          }],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+
+    await signIn(harness, sessionA);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-failed", text: "Thất bại", kind: "failed" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, true);
+    assert.strictEqual(harness.byId["send-button"].disabled, true);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+  }
+
+  // 3. A poll in flight cannot overlap another poll or schedule a duplicate timer.
+  {
+    const harness = await makeHarness();
+    const pendingPoll = deferred();
+    let documentCalls = 0;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        if (documentCalls === 1) {
+          return response(200, {
+            documents: [docQueued],
+            total: 1,
+            pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+          });
+        }
+        return pendingPoll.promise;
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+
+    await signIn(harness, sessionA);
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    await harness.flushMicrotasks();
+    assert.strictEqual(documentCalls, 2);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+
+    pendingPoll.resolve(response(200, {
+      documents: [docReady],
+      total: 1,
+      pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+    }));
+    await harness.flushMicrotasks();
+    assert.strictEqual(documentCalls, 2);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Sẵn sàng", kind: "ready" },
+    ]);
+  }
+
+  // 4. Polling errors use bounded backoff and recover on success.
+  {
+    const harness = await makeHarness();
+    let documentCalls = 0;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        if (documentCalls === 1) {
+          return response(200, {
+            documents: [docQueued],
+            total: 1,
+            pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+          });
+        }
+        if (documentCalls <= 4) {
+          throw new Error("transient network error");
+        }
+        return response(200, {
+          documents: [docReady],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+
+    await signIn(harness, sessionA);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    assert.deepStrictEqual(harness.delayedTimers(), [30000]);
+    assert.strictEqual(await harness.runNextDelayedTimer(), 30000);
+    assert.deepStrictEqual(harness.delayedTimers(), [60000]);
+    assert.strictEqual(await harness.runNextDelayedTimer(), 60000);
+    assert.deepStrictEqual(harness.delayedTimers(), [60000]);
+    assert.strictEqual(await harness.runNextDelayedTimer(), 60000);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Sẵn sàng", kind: "ready" },
+    ]);
+  }
+
+  // 5. Auth changes cancel timers and invalidate in-flight polling results.
+  {
+    const harness = await makeHarness();
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        return response(200, {
+          documents: [docQueued],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+    await signIn(harness, sessionA);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+    harness.client.__setSession(null);
+    harness.client.__emit("SIGNED_OUT", null);
+    await harness.flush();
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+    assert.strictEqual(harness.byId["app-shell"].hidden, true);
+  }
+
+  {
+    const harness = await makeHarness();
+    const stalePoll = deferred();
+    let documentCalls = 0;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        if (documentCalls === 1) {
+          return response(200, {
+            documents: [docQueued],
+            total: 1,
+            pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+          });
+        }
+        return stalePoll.promise;
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+    await signIn(harness, sessionA);
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    await harness.flushMicrotasks();
+    assert.strictEqual(documentCalls, 2);
+
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-b" });
+      if (url === "/documents?page=1&page_size=50") {
+        return response(200, {
+          documents: [docBReady],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+    harness.client.__setSession(null);
+    harness.client.__emit("SIGNED_OUT", null);
+    await harness.flush();
+    harness.client.__setSession(sessionB);
+    harness.client.__emit("SIGNED_IN", sessionB);
+    await harness.flush();
+    assert.strictEqual(harness.byId["auth-user-email"].textContent, "b@example.com");
+    assert.deepStrictEqual(harness.documentIds(), ["doc-b"]);
+
+    stalePoll.resolve(response(200, {
+      documents: [docReady],
+      total: 1,
+      pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+    }));
+    await harness.flushMicrotasks();
+    assert.strictEqual(harness.byId["auth-user-email"].textContent, "b@example.com");
+    assert.deepStrictEqual(harness.documentIds(), ["doc-b"]);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-b", text: "Sẵn sàng", kind: "ready" },
+    ]);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+  }
+
+  // 6. Upload is accepted promptly, clears input, refreshes library and polls.
+  {
+    const harness = await makeHarness();
+    let documentCalls = 0;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        if (documentCalls === 1) {
+          return response(200, {
+            documents: [],
+            total: 0,
+            pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+          });
+        }
+        return response(200, {
+          documents: [{
+            document_id: "doc-upload",
+            document_name: "new.pdf",
+            chunk_count: 0,
+            status: "queued",
+            searchable: false,
+          }],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: false, next_page: null },
+        });
+      }
+      if (url === "/upload-pdf") {
+        return response(202, {
+          document_id: "doc-upload",
+          document_name: "new.pdf",
+          status: "queued",
+          message: "Đã nhận new.pdf; tài liệu đang được xử lý.",
+        });
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+    await signIn(harness, sessionA);
+    const file = new File(["%PDF-1.7\n"], "new.pdf", { type: "application/pdf" });
+    harness.byId["pdf-input"].files = [file];
+    harness.byId["pdf-input"].dispatch("change", { preventDefault() {} });
+    harness.byId["upload-button"].dispatch("click", { preventDefault() {} });
+    await harness.flush();
+
+    assert.ok(harness.byId["upload-status"].textContent.includes("Đã nhận new.pdf"));
+    assert.strictEqual(harness.byId["pdf-input"].value, "");
+    assert.strictEqual(harness.byId["selected-file"].textContent, "");
+    assert.deepStrictEqual(harness.documentIds(), ["doc-upload"]);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-upload", text: "Đang xếp hàng", kind: "queued" },
+    ]);
+    assert.strictEqual(harness.byId["question-input"].disabled, true);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+  }
+
+  // 7. A polling timer consumed during load-more is rescheduled after failure.
+  {
+    const harness = await makeHarness();
+    const pendingLoadMore = deferred();
+    let documentCalls = 0;
+    let page2Calls = 0;
+    let pollReady = false;
+    harness.setFetchHandler(async (url) => {
+      if (url === "/api/auth/me") return response(200, { user_id: "user-a" });
+      if (url === "/documents?page=1&page_size=50") {
+        documentCalls += 1;
+        if (documentCalls === 1) {
+          return response(200, {
+            documents: [docQueued],
+            total: 1,
+            pagination: { page: 1, page_size: 50, has_more: true, next_page: 2 },
+          });
+        }
+        return response(200, {
+          documents: [pollReady ? docReady : docRunning],
+          total: 1,
+          pagination: { page: 1, page_size: 50, has_more: true, next_page: 2 },
+        });
+      }
+      if (url === "/documents?page=2&page_size=50") {
+        page2Calls += 1;
+        return pendingLoadMore.promise;
+      }
+      throw new Error("unexpected fetch " + url);
+    });
+
+    await signIn(harness, sessionA);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+    harness.byId["load-more-button"].dispatch("click", { preventDefault() {} });
+    await harness.flushMicrotasks();
+    assert.strictEqual(page2Calls, 1);
+    assert.strictEqual(harness.byId["load-more-button"].disabled, true);
+
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    await harness.flushMicrotasks();
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+
+    pendingLoadMore.reject(new Error("load more failed"));
+    await harness.flush();
+    assert.strictEqual(harness.byId["load-more-button"].disabled, false);
+    assert.deepStrictEqual(harness.delayedTimers(), [15000]);
+
+    pollReady = true;
+    assert.strictEqual(await harness.runNextDelayedTimer(), 15000);
+    assert.deepStrictEqual(harness.documentStatuses(), [
+      { id: "doc-q", text: "Sẵn sàng", kind: "ready" },
+    ]);
+    assert.deepStrictEqual(harness.delayedTimers(), []);
+  }
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"""
+    env = os.environ.copy()
+    env["APP_JS_PATH"] = str(STATIC_DIR / "app.js")
+    result = subprocess.run(
+        [node, "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
 def test_wrangler_uses_cloudflare_static_and_disables_preview_urls():
     config = json.loads(
         (CLOUDFLARE_DIR / "wrangler.jsonc").read_text(encoding="utf-8")

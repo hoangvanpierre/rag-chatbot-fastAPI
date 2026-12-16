@@ -70,13 +70,24 @@ _REQUIRED_ENV_NAMES = (
 class AISearchError(Exception):
     """Lỗi AI Search đã được làm sạch, không chứa token hay body upstream."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: str | None = None,
+        error_code: object | None = None,
+        reason_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
+        self.error_code = error_code
+        self.reason_code = reason_code
 
 
 class AISearchUnavailableError(AISearchError):
-    """Timeout, lỗi kết nối hoặc 408/429/499/5xx: upload có thể chưa rõ ràng."""
+    """Timeout, lỗi kết nối hoặc 408/499/5xx: upload có thể chưa rõ ràng."""
 
 
 class AISearchRejectedError(AISearchError):
@@ -184,6 +195,50 @@ def _as_str(value: object) -> str | None:
         return None
     text = value.strip()
     return text or None
+
+
+_UPLOAD_DIAG_PREFIX = "[rag-upload-diag]"
+
+
+def _upload_diag(event: str, **fields: object) -> None:
+    """Ghi log chẩn đoán upload có cấu trúc, chỉ gồm trường an toàn."""
+    payload: dict[str, object] = {"event": event}
+    for key, value in fields.items():
+        if value is None or isinstance(value, (str, int, bool)):
+            payload[key] = value
+        else:
+            payload[key] = str(value)
+    try:
+        print(
+            f"{_UPLOAD_DIAG_PREFIX} "
+            + json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+        )
+    except Exception:
+        pass
+
+
+def _error_code_from_payload(payload: Mapping[str, Any]) -> int | None:
+    errors = payload.get("errors")
+    if not isinstance(errors, list):
+        return None
+    for item in errors:
+        if not isinstance(item, Mapping):
+            continue
+        code = item.get("code")
+        if isinstance(code, bool):
+            continue
+        if isinstance(code, int):
+            return code
+        if isinstance(code, str):
+            text = code.strip()
+            if text and len(text) <= 10 and text.isascii() and text.isdigit():
+                return int(text)
+    return None
 
 
 def _positive_timeout(value: object) -> float | None:
@@ -321,9 +376,22 @@ class UploadedItem:
     key: str
     status: str
     chunk_count: int = 0
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] | None = field(default_factory=dict)
     error: str | None = None
     warnings: list[UploadWarning] = field(default_factory=list)
+    metadata_state: str = "valid"
+
+    @property
+    def metadata_is_valid(self) -> bool:
+        return self.metadata_state == "valid"
+
+    @property
+    def metadata_is_null(self) -> bool:
+        return self.metadata_state == "null"
+
+    @property
+    def metadata_is_invalid(self) -> bool:
+        return self.metadata_state == "invalid"
 
     @property
     def document_id_warnings(self) -> list[UploadWarning]:
@@ -340,8 +408,12 @@ class UploadedItem:
 
     @property
     def searchable(self) -> bool:
-        """Chỉ completed và document_id filter được mới coi là sẵn sàng."""
-        return self.status == SEARCHABLE_STATUS and self.document_id_filterable
+        """Chỉ completed, filter được và có chunk mới coi là sẵn sàng."""
+        return (
+            self.status == SEARCHABLE_STATUS
+            and self.document_id_filterable
+            and self.chunk_count > 0
+        )
 
     @property
     def retrieval_ready(self) -> bool:
@@ -401,6 +473,7 @@ class ItemRecord:
         return (
             self.status == SEARCHABLE_STATUS
             and self.document_id_filterable
+            and self.chunks_count > 0
         )
 
     def to_document(self) -> dict[str, Any]:
@@ -574,14 +647,39 @@ class AISearchClient:
         messages = self._error_messages(payload)
         detail = "; ".join(messages)[:500] or "không có chi tiết"
         detail = self._redact(detail)
+        error_code = _error_code_from_payload(payload)
         if status_code is None:
-            return AISearchError(f"Cloudflare AI Search báo lỗi: {detail}")
+            return AISearchError(
+                f"Cloudflare AI Search báo lỗi: {detail}",
+                error_code=error_code,
+            )
         return AISearchError(
             f"Cloudflare AI Search trả về lỗi HTTP {status_code}: {detail}",
             status_code=status_code,
+            error_code=error_code,
         )
 
-    def _http_error(self, response: httpx.Response) -> AISearchError:
+    @staticmethod
+    def _safe_retry_after(response: httpx.Response) -> str | None:
+        raw = response.headers.get("retry-after")
+        if not isinstance(raw, str):
+            return None
+        value = raw.strip()
+        if (
+            not value
+            or not value.isascii()
+            or not value.isdigit()
+            or len(value) > 10
+        ):
+            return None
+        return str(int(value))
+
+    def _http_error(
+        self,
+        response: httpx.Response,
+        *,
+        reject_429: bool = False,
+    ) -> AISearchError:
         payload: Mapping[str, Any] = {}
         try:
             decoded = response.json()
@@ -592,12 +690,23 @@ class AISearchClient:
         error = self._error_from_payload(
             payload, status_code=response.status_code
         )
+        if response.status_code == 429 and reject_429:
+            return AISearchRejectedError(
+                str(error),
+                status_code=429,
+                retry_after=self._safe_retry_after(response),
+                error_code=getattr(error, "error_code", None),
+            )
         if response.status_code in {408, 429, 499} or response.status_code >= 500:
             return AISearchUnavailableError(
-                str(error), status_code=response.status_code
+                str(error),
+                status_code=response.status_code,
+                error_code=getattr(error, "error_code", None),
             )
         return AISearchRejectedError(
-            str(error), status_code=response.status_code
+            str(error),
+            status_code=response.status_code,
+            error_code=getattr(error, "error_code", None),
         )
 
     def _decode_payload(self, response: httpx.Response) -> dict[str, Any]:
@@ -605,17 +714,23 @@ class AISearchClient:
             payload = response.json()
         except ValueError as exc:
             raise AISearchError(
-                "Cloudflare AI Search trả về JSON không hợp lệ."
+                "Cloudflare AI Search trả về JSON không hợp lệ.",
+                reason_code="provider_invalid_json",
             ) from exc
 
         if not isinstance(payload, dict):
             raise AISearchError(
-                "Cloudflare AI Search trả về cấu trúc JSON không hợp lệ."
+                "Cloudflare AI Search trả về cấu trúc JSON không hợp lệ.",
+                reason_code="provider_invalid_payload_shape",
             )
 
         if payload.get("success") is False:
             error = self._error_from_payload(payload)
-            raise AISearchRejectedError(str(error)) from error
+            raise AISearchRejectedError(
+                str(error),
+                error_code=getattr(error, "error_code", None),
+                reason_code="provider_success_false",
+            ) from error
 
         return payload
 
@@ -623,6 +738,8 @@ class AISearchClient:
         self,
         method: str,
         url: str,
+        *,
+        reject_429: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         try:
@@ -639,7 +756,7 @@ class AISearchClient:
             ) from exc
 
         if not 200 <= response.status_code < 300:
-            raise self._http_error(response)
+            raise self._http_error(response, reject_429=reject_429)
 
         return self._decode_payload(response)
 
@@ -705,21 +822,66 @@ class AISearchClient:
         payload = await self._request_json(
             "POST",
             self._url("/items"),
+            reject_429=True,
             data=data,
             files={"file": (item_key, content, "application/pdf")},
         )
 
         result = payload.get("result")
-        if not isinstance(result, dict):
+        result_is_dict = isinstance(result, dict)
+        result_has_metadata = result_is_dict and "metadata" in result
+        raw_result_metadata = (
+            result.get("metadata") if result_is_dict else None
+        )
+        metadata_is_dict = isinstance(raw_result_metadata, dict)
+        if result_has_metadata and raw_result_metadata is None:
+            metadata_state = "null"
+        elif metadata_is_dict:
+            metadata_state = "valid"
+        else:
+            metadata_state = "invalid"
+        _upload_diag(
+            "provider_upload_response_received",
+            document_id=document_id,
+            result_is_dict=result_is_dict,
+            result_has_id=result_is_dict and "id" in result,
+            result_has_key=result_is_dict and "key" in result,
+            result_has_status=result_is_dict and "status" in result,
+            result_has_chunks_count=(
+                result_is_dict and "chunks_count" in result
+            ),
+            result_has_metadata=result_has_metadata,
+            metadata_is_dict=metadata_is_dict,
+            metadata_is_null=metadata_state == "null",
+            metadata_state=metadata_state,
+            metadata_has_document_id=(
+                metadata_is_dict and "document_id" in raw_result_metadata
+            ),
+            metadata_has_document_name=(
+                metadata_is_dict and "document_name" in raw_result_metadata
+            ),
+        )
+        if not result_is_dict:
             raise AISearchError(
-                "Cloudflare AI Search trả về kết quả upload không hợp lệ."
+                "Cloudflare AI Search trả về kết quả upload không hợp lệ.",
+                reason_code="provider_upload_result_not_object",
             )
 
-        returned_metadata = result.get("metadata")
-        if not isinstance(returned_metadata, dict):
-            returned_metadata = metadata
+        if metadata_state == "valid":
+            returned_metadata: dict[str, Any] | None = raw_result_metadata
+        elif metadata_state == "null":
+            returned_metadata = None
+        else:
+            returned_metadata = {}
 
-        returned_name = _as_str(returned_metadata.get("document_name"))
+        if isinstance(returned_metadata, dict):
+            returned_document_id = _as_str(
+                returned_metadata.get("document_id")
+            )
+            returned_name = _as_str(returned_metadata.get("document_name"))
+        else:
+            returned_document_id = None
+            returned_name = None
         error = _as_str(result.get("error"))
         raw_warnings = result.get("warnings")
         if raw_warnings is None:
@@ -727,15 +889,16 @@ class AISearchClient:
         warnings = _parse_upload_warnings(raw_warnings)
 
         return UploadedItem(
-            document_id=document_id,
-            document_name=returned_name or metadata_name,
+            document_id=returned_document_id or "",
+            document_name=returned_name or "",
             item_id=_as_str(result.get("id")) or "",
-            key=_as_str(result.get("key")) or item_key,
-            status=normalize_status(result.get("status"), default="queued"),
+            key=_as_str(result.get("key")) or "",
+            status=normalize_status(result.get("status"), default="error"),
             chunk_count=max(0, _as_int(result.get("chunks_count"), 0)),
             metadata=returned_metadata,
             error=error,
             warnings=warnings,
+            metadata_state=metadata_state,
         )
 
     @staticmethod

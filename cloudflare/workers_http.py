@@ -119,15 +119,21 @@ class WorkersFetchTransport(httpx.AsyncBaseTransport):
         ]
         return self._js.Headers.new(pairs)
 
-    def _request_body(self, request: httpx.Request):
-        content = request.content
+    async def _request_body(self, request: httpx.Request):
+        try:
+            content = request.content
+        except httpx.RequestNotRead:
+            # Multipart/file uploads keep an unconsumed async stream until
+            # explicitly read; materialize it before handing bytes to Fetch.
+            await request.aread()
+            content = request.content
         if not content:
             return None
         # to_js copies buffer-protocol data into a JS TypedArray; Uint8Array
         # makes the binary body type explicit for Fetch.
         return self._js.Uint8Array.new(self._js.to_js(content))
 
-    def _prepare_request(self, request: httpx.Request):
+    async def _prepare_request(self, request: httpx.Request):
         timeout = self._request_timeout(request)
         controller = None
         timer = None
@@ -140,7 +146,7 @@ class WorkersFetchTransport(httpx.AsyncBaseTransport):
             # (including Authorization) to an unexpected destination.
             "redirect": "error",
         }
-        body = self._request_body(request)
+        body = await self._request_body(request)
         if body is not None:
             options["body"] = body
 
@@ -262,7 +268,7 @@ class WorkersFetchTransport(httpx.AsyncBaseTransport):
         if self._closed:
             raise httpx.TransportError("Fetch transport đã đóng.")
 
-        js_request, controller, timer, callback = self._prepare_request(
+        js_request, controller, timer, callback = await self._prepare_request(
             request
         )
         try:

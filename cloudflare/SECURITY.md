@@ -297,29 +297,53 @@ may access.
 
 ## 6. Rate limiting and cost controls
 
-Cloudflare’s native Workers Rate Limiting binding (`ratelimits`) is available
-for Worker code, but **no binding is configured** and no paid service was added.
+Cloudflare’s native Workers Rate Limiting binding (`ratelimits`) is configured
+in `wrangler.jsonc` as `RATE_LIMITER` with namespace ID `"1001"` and simple
+configuration `limit: 60`, `period: 60` (60 weighted units per 60-second window
+per user, per Cloudflare location). No paid service, Durable Object, or extra
+database is added.
 
-Evaluation:
-
-- Useful as a coarse, best-effort protection for expensive routes such as
-  `POST /upload-pdf` and `POST /ask`.
-- Limits are **per Cloudflare location**, approximate, and eventually
-  consistent. Requests can exceed the configured threshold while local counts
-  synchronize.
-- It is **not a strict global quota** and must not be described as one.
-- A practical future configuration would use a stable key derived from the
-  edge Access identity or the verified Supabase user ID (not raw IP addresses)
-  and weighted `delta` values so `/ask` consumes more allowance than cheaper
-  routes.
-- Strict global limits would require a Durable Object counter (or another
-  strongly consistent store), which is intentionally out of scope here.
-- Combine rate limiting with Cloudflare Access, upstream AI Search/OpenRouter
-  quotas, monitoring, and `429` handling. Do not rely on the Worker binding
-  alone to control cost.
-
-No `ratelimits` binding is declared in `wrangler.jsonc` because it would require
-production configuration and a live rate-limit namespace.
+- The rate-limit key is the verified Supabase JWT subject (`identity.subject`)
+  produced by `_authenticated_request()`. It is never derived from a
+  client-provided user ID, email address, document ID, IP address, or access
+  token.
+- The four expensive protected routes share one weighted allowance and the same
+  key/binding: `GET /documents` has weight `1`, `POST /api/search` weight `4`,
+  `POST /upload-pdf` weight `5`, and `POST /ask` weight `10`. The limiter runs
+  after JWT authentication/verification and before registry, AI Search, upload,
+  retrieval, or OpenRouter work.
+- A false `success` result returns HTTP `429` with a generic Vietnamese JSON
+  detail message. A missing binding, malformed result, JavaScript conversion
+  failure, or rejected/failed `.limit()` call fails closed with a generic
+  Vietnamese HTTP `503`. Responses do not expose user IDs, internal keys,
+  binding values, exception text, upstream details, or invented `Retry-After`
+  values.
+- `GET /api/auth/me`, `GET /api/health`, `GET /api/auth/config`,
+  `GET /api/ai-search/status`, and static asset routes are not rate-limited by
+  this binding.
+- Limits are **approximate, per Cloudflare location, and eventually
+  consistent**. Requests can exceed the configured threshold while local counts
+  synchronize. This is **not a strict global quota**, daily limit, or monthly
+  usage budget.
+- Weighted decisions use the count before the call: an allowed request can
+  cross the threshold with its `delta`, and denied calls do not increment the
+  count.
+- Existing body-limit/content-type middleware reads and caps request bodies
+  before route handlers, so this route-level placement does not prevent the
+  capped body read/parsing. Authentication and JWKS verification also occur
+  before the limiter and are not rate-limited by this placement.
+- Strict global limits would require a Durable Object counter or another
+  strongly consistent store, which is intentionally out of scope. Combine rate
+  limiting with Cloudflare Access, Supabase RLS ownership, upstream AI Search
+  and OpenRouter quotas, monitoring, and `429` handling. Do not rely on the
+  Worker binding alone to control cost. Cloudflare Rate Limiting, Cloudflare
+  Access, and Supabase RLS remain distinct controls.
+- Namespace ID `1001` must be confirmed unique within the user’s Cloudflare
+  account before deployment; reuse of the same namespace ID shares counters
+  across Workers for the same key within a Cloudflare location. Workers Rate
+  Limiting bindings are not currently visible in the Cloudflare dashboard, so
+  monitor Worker `429`/`503` responses through observability rather than a
+  dashboard binding view.
 
 ## 7. Cloudflare-specific frontend
 
@@ -372,8 +396,10 @@ frontends are intentionally separate copies.
 - Access identity and Supabase identity are independent; the Worker does not
   map an Access email to a Supabase `sub`.
 - No WAF custom rules, Turnstile, or bot protection are configured.
-- No Workers Rate Limiting binding is configured; there is no strict global
-  quota.
+- Workers Rate Limiting is configured as a best-effort, per-location control;
+  it is approximate, eventually consistent, and is not a strict global quota or
+  daily/monthly usage budget. Namespace ID `1001` uniqueness within the
+  Cloudflare account must be confirmed before deployment.
 - No CSP is set.
 - PDF validation checks structure/signature only; AI Search performs the actual
   indexing. Malware scanning is not present.

@@ -14,6 +14,7 @@ Cấu hình lấy từ Worker environment:
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from collections.abc import Mapping
@@ -183,6 +184,18 @@ def _as_str(value: object) -> str | None:
         return None
     text = value.strip()
     return text or None
+
+
+def _positive_timeout(value: object) -> float | None:
+    """Chuẩn hóa timeout per-request; None giữ timeout mặc định của client."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("timeout phải là số dương hữu hạn")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError("timeout phải là số dương hữu hạn")
+    return number
 
 
 def normalize_status(value: object, *, default: str = "error") -> str:
@@ -755,6 +768,7 @@ class AISearchClient:
         key: str | None = None,
         metadata_filter: Mapping[str, Any] | str | None = None,
         source: str | None = "builtin",
+        timeout: float | None = None,
     ) -> ItemPage:
         """Liệt kê một trang item; mặc định chỉ lấy source "builtin"."""
         if isinstance(page, bool) or not isinstance(page, int) or page < 1:
@@ -765,6 +779,7 @@ class AISearchClient:
             or not 1 <= per_page <= 50
         ):
             raise ValueError("per_page phải nằm trong khoảng 1-50")
+        request_timeout = _positive_timeout(timeout)
 
         params: dict[str, Any] = {"page": page, "per_page": per_page}
         if status is not None:
@@ -794,8 +809,11 @@ class AISearchClient:
             if source_value:
                 params["source"] = source_value
 
+        request_kwargs: dict[str, Any] = {"params": params}
+        if request_timeout is not None:
+            request_kwargs["timeout"] = request_timeout
         payload = await self._request_json(
-            "GET", self._url("/items"), params=params
+            "GET", self._url("/items"), **request_kwargs
         )
 
         raw_items = payload.get("result")
@@ -824,7 +842,12 @@ class AISearchClient:
             count=_as_int(result_info.get("count"), len(items)),
         )
 
-    async def find_item_by_key(self, key: str) -> ItemRecord | None:
+    async def find_item_by_key(
+        self,
+        key: str,
+        *,
+        timeout: float | None = None,
+    ) -> ItemRecord | None:
         """Tra cứu chính xác một item bằng key + source=builtin (Beta API).
 
         Chỉ đọc một trang có giới hạn, không fallback sang list toàn bộ.
@@ -839,6 +862,7 @@ class AISearchClient:
             per_page=50,
             key=normalized_key,
             source="builtin",
+            timeout=timeout,
         )
         matches = [item for item in page.items if item.key == normalized_key]
         if not matches:

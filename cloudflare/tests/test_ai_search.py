@@ -1140,3 +1140,104 @@ def test_find_item_by_key_returns_none_when_empty():
     key = "11111111-1111-4111-8111-111111111111-document.pdf"
     assert run_with_client(handler, lambda client: client.find_item_by_key(key)) is None
     assert len(calls) == 1
+
+
+def test_find_item_by_key_passes_per_request_timeout_extension():
+    key = "11111111-1111-4111-8111-111111111111-document.pdf"
+    seen_timeouts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(request.extensions.get("timeout"))
+        return httpx.Response(
+            200,
+            json=list_payload([], page=1, per_page=50, total_count=0),
+        )
+
+    assert (
+        run_with_client(
+            handler,
+            lambda client: client.find_item_by_key(key, timeout=1.25),
+        )
+        is None
+    )
+    timeout = seen_timeouts[0]
+    assert timeout["connect"] == pytest.approx(1.25)
+    assert timeout["read"] == pytest.approx(1.25)
+    assert timeout["write"] == pytest.approx(1.25)
+    assert timeout["pool"] == pytest.approx(1.25)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, True, float("nan"), float("inf"), "1"],
+)
+def test_find_item_by_key_rejects_invalid_timeout(bad_timeout):
+    calls = []
+    key = "11111111-1111-4111-8111-111111111111-document.pdf"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json=list_payload([], page=1, per_page=50, total_count=0),
+        )
+
+    async def action(client: AISearchClient):
+        with pytest.raises(ValueError):
+            await client.find_item_by_key(key, timeout=bad_timeout)
+
+    run_with_client(handler, action)
+    assert calls == []
+
+
+def test_upload_wait_for_completion_does_not_inherit_lookup_timeout():
+    document_id = "11111111-1111-4111-8111-111111111111"
+    key = f"{document_id}-document.pdf"
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            seen["upload_timeout"] = request.extensions.get("timeout")
+            parts = parse_multipart(request)
+            assert parts["wait_for_completion"][1] == b"true"
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "result": {
+                        "id": "item-1",
+                        "key": key,
+                        "status": "queued",
+                        "chunks_count": 0,
+                        "metadata": {
+                            "document_id": document_id,
+                            "document_name": "report.pdf",
+                        },
+                    },
+                },
+            )
+        seen["lookup_timeout"] = request.extensions.get("timeout")
+        return httpx.Response(
+            200,
+            json=list_payload([], page=1, per_page=50, total_count=0),
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=30.0,
+        ) as http:
+            client = AISearchClient(make_config(), http_client=http)
+            await client.upload_item(
+                "report.pdf",
+                PDF_BYTES,
+                document_id=document_id,
+                item_key=key,
+                document_name="report.pdf",
+                wait_for_completion=True,
+            )
+            await client.find_item_by_key(key, timeout=1.25)
+
+    asyncio.run(scenario())
+    assert seen["upload_timeout"]["read"] == pytest.approx(30.0)
+    assert seen["lookup_timeout"]["read"] == pytest.approx(1.25)

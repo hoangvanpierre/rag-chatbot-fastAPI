@@ -1560,3 +1560,10 @@ def test_wrangler_uses_cloudflare_static_and_disables_preview_urls():
     assert assets["binding"] == "ASSETS"
     assert assets["run_worker_first"] is True
     assert config["preview_urls"] is False
+    ratelimits = config["ratelimits"]
+    assert len(ratelimits) == 1
+    assert ratelimits[0] == {
+        "name": "RATE_LIMITER",
+        "namespace_id": "1001",
+        "simple": {"limit": 60, "period": 60},
+    }

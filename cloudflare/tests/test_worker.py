@@ -103,9 +103,25 @@ class EnvMiddleware:
         await self.app(scope, receive, send)
 
 
+class FakeRateLimiter:
+    async def limit(self, options):
+        return SimpleNamespace(success=True)
+
+
+def _with_default_rate_limiter(env):
+    if isinstance(env, dict):
+        env.setdefault("RATE_LIMITER", FakeRateLimiter())
+    elif env is not None and not hasattr(env, "RATE_LIMITER"):
+        try:
+            setattr(env, "RATE_LIMITER", FakeRateLimiter())
+        except Exception:
+            pass
+    return env
+
+
 def make_client(env) -> TestClient:
     return TestClient(
-        EnvMiddleware(worker.app, env),
+        EnvMiddleware(worker.app, _with_default_rate_limiter(env)),
         headers={"Authorization": f"Bearer {ACCESS_TOKEN}"},
     )
 
@@ -254,10 +270,26 @@ def registry(monkeypatch):
             raise InvalidTokenError("missing_token")
         return SimpleNamespace(subject=USER_ID)
 
+    fake_js = types.ModuleType("js")
+    fake_js.JSON = SimpleNamespace(parse=lambda value: json.loads(value))
+    monkeypatch.setitem(sys.modules, "js", fake_js)
     monkeypatch.setattr(worker, "authenticate_request", fake_authenticate)
     factory = FakeRegistryFactory()
     monkeypatch.setattr(worker, "DocumentRegistryClient", factory)
     return factory
+
+
+@pytest.fixture(autouse=True)
+def upload_verify_clock(monkeypatch):
+    state = {"now": 0.0, "sleeps": []}
+
+    async def fake_sleep(seconds):
+        state["sleeps"].append(seconds)
+        state["now"] += seconds
+
+    monkeypatch.setattr(worker, "_upload_verify_now", lambda: state["now"])
+    monkeypatch.setattr(worker, "_upload_verify_sleep", fake_sleep)
+    return state
 
 
 class FakeAssetResponse:
@@ -315,8 +347,11 @@ class FakeSession:
             raise self.factory.upload_error
         return self.factory.upload_result
 
-    async def find_item_by_key(self, key: str):
+    async def find_item_by_key(self, key: str, *, timeout=None):
         self.factory.lookup_calls.append(key)
+        self.factory.lookup_timeouts.append(timeout)
+        if self.factory.lookup_hook is not None:
+            self.factory.lookup_hook(key, timeout)
         responses = self.factory.lookup_responses
         if responses is not None:
             index = min(len(self.factory.lookup_calls) - 1, len(responses) - 1)
@@ -397,6 +432,7 @@ class FakeClientFactory:
         documents_error=None,
         search_error=None,
         lookup_responses=None,
+        lookup_hook=None,
     ):
         self.upload_result = upload_result
         self.documents_result = documents_result or {
@@ -408,11 +444,13 @@ class FakeClientFactory:
         self.documents_error = documents_error
         self.search_error = search_error
         self.lookup_responses = lookup_responses
+        self.lookup_hook = lookup_hook
         self.env_seen = None
         self.upload_calls = []
         self.upload_kwargs = []
         self.list_calls = []
         self.lookup_calls = []
+        self.lookup_timeouts = []
         self.search_calls = []
 
     def from_env(self, env, **kwargs):
@@ -582,7 +620,7 @@ def test_upload_valid_pdf(monkeypatch):
     filename, content, wait_for_completion = factory.upload_calls[0]
     assert filename == "../report.pdf"
     assert content == PDF_BYTES
-    assert wait_for_completion is False
+    assert wait_for_completion is True
     assert factory.upload_kwargs[0] == {
         "document_id": DOC_1_ID,
         "item_key": f"{DOC_1_ID}-document.pdf",
@@ -1535,7 +1573,7 @@ def test_unhandled_exception_is_generic(monkeypatch):
             raise RuntimeError(f"internal secret {TOKEN}")
 
     monkeypatch.setattr(worker, "AISearchClient", ExplodingFactory())
-    app = EnvMiddleware(worker.app, {})
+    app = EnvMiddleware(worker.app, _with_default_rate_limiter({}))
     with TestClient(
         app,
         headers={"Authorization": f"Bearer {ACCESS_TOKEN}"},
@@ -1699,6 +1737,57 @@ def test_maximum_question_still_works_within_json_body_limit(monkeypatch):
     assert response.json()["answer"] == "Câu trả lời"
 
 
+def test_upload_lookup_unavailable_then_match_succeeds(
+    monkeypatch, registry
+):
+    factory = FakeClientFactory(
+        upload_error=AISearchUnavailableError(
+            f"timeout {TOKEN} {DOC_1_ID}", status_code=504
+        ),
+        lookup_responses=[
+            AISearchError(f"beta unavailable {TOKEN}", status_code=502),
+            item_record(status="queued"),
+        ],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == DOC_1_ID
+    assert registry.records[DOC_1_ID].revoked_at is None
+    assert len(factory.lookup_calls) == 2
+    assert TOKEN not in response.text
+    assert "beta unavailable" not in response.text
+
+
+def test_upload_generic_exception_returns_safe_502(monkeypatch, registry):
+    class ExplodingFactory:
+        def from_env(self, env, **kwargs):
+            raise RuntimeError(f"secret={TOKEN} {ACCESS_TOKEN}")
+
+    monkeypatch.setattr(worker, "AISearchClient", ExplodingFactory())
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+    assert TOKEN not in response.text
+    assert ACCESS_TOKEN not in response.text
+    assert "secret=" not in response.text
+
+
 # --- Task 1.2 ownership / revocation / partial failure tests ----------------
 
 
@@ -1780,7 +1869,7 @@ def test_upload_ambiguous_success_is_verified_by_exact_key(
 
 
 def test_upload_ambiguous_missing_after_retries_revokes(
-    monkeypatch, registry
+    monkeypatch, registry, upload_verify_clock
 ):
     factory = FakeClientFactory(
         upload_result=None,
@@ -1800,7 +1889,10 @@ def test_upload_ambiguous_missing_after_retries_revokes(
         "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
     )
     assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
-    assert len(factory.lookup_calls) == 3
+    assert len(factory.lookup_calls) > 1
+    assert upload_verify_clock["now"] == pytest.approx(
+        worker._UPLOAD_VERIFY_WINDOW_SECONDS
+    )
 
 
 def test_upload_accepted_read_after_write_retry_succeeds(
@@ -1819,12 +1911,245 @@ def test_upload_accepted_read_after_write_retry_succeeds(
         )
 
     assert response.status_code == 200
+    assert response.json()["status"] == "queued"
     assert registry.records[DOC_1_ID].revoked_at is None
     assert len(factory.lookup_calls) == 2
 
 
+def test_upload_transient_metadata_mismatch_then_match_succeeds(
+    monkeypatch, registry, upload_verify_clock
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[
+            item_record(status="completed", document_name="stale.pdf"),
+            item_record(status="queued"),
+        ],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == DOC_1_ID
+    assert response.json()["status"] == "queued"
+    assert registry.records[DOC_1_ID].revoked_at is None
+    assert len(factory.lookup_calls) == 2
+    assert upload_verify_clock["now"] > 0
+
+
+def test_upload_persistent_mismatch_until_deadline_fails_closed(
+    monkeypatch, registry, upload_verify_clock
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[item_record(document_name="stale.pdf")],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert len(factory.lookup_calls) > 1
+    assert upload_verify_clock["now"] == pytest.approx(
+        worker._UPLOAD_VERIFY_WINDOW_SECONDS
+    )
+    assert all(
+        0 < delay <= worker._UPLOAD_VERIFY_MAX_DELAY_SECONDS
+        for delay in upload_verify_clock["sleeps"]
+    )
+    assert all(
+        timeout is not None and 0 < timeout <= worker._UPLOAD_VERIFY_WINDOW_SECONDS
+        for timeout in factory.lookup_timeouts
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+def test_upload_lookup_receives_remaining_deadline_timeout(
+    monkeypatch, registry, upload_verify_clock
+):
+    observations = []
+
+    def hook(key, timeout):
+        observations.append((upload_verify_clock["now"], timeout))
+        if len(observations) == 1:
+            upload_verify_clock["now"] += 0.15
+
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[None, item_record(status="queued")],
+        lookup_hook=hook,
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert len(observations) == 2
+    window = worker._UPLOAD_VERIFY_WINDOW_SECONDS
+    assert observations[0][0] == pytest.approx(0.0)
+    assert observations[0][1] == pytest.approx(window)
+    assert observations[1][0] == pytest.approx(0.25)
+    assert observations[1][1] == pytest.approx(window - observations[1][0])
+    assert all(
+        timeout is not None and timeout <= window - now
+        for now, timeout in observations
+    )
+
+
+@pytest.mark.parametrize("advance_seconds", [5.0, 6.0])
+def test_upload_match_returned_after_deadline_is_rejected(
+    monkeypatch,
+    registry,
+    upload_verify_clock,
+    advance_seconds,
+):
+    def hook(key, timeout):
+        upload_verify_clock["now"] += advance_seconds
+
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[item_record(status="completed")],
+        lookup_hook=hook,
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert len(factory.lookup_calls) == 1
+    assert factory.lookup_timeouts == pytest.approx(
+        [worker._UPLOAD_VERIFY_WINDOW_SECONDS]
+    )
+    assert upload_verify_clock["sleeps"] == []
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+def test_upload_no_new_lookup_starts_after_deadline(
+    monkeypatch, registry, upload_verify_clock
+):
+    def hook(key, timeout):
+        upload_verify_clock["now"] += (
+            worker._UPLOAD_VERIFY_WINDOW_SECONDS
+        )
+
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[item_record(status="completed")],
+        lookup_hook=hook,
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert len(factory.lookup_calls) == 1
+    assert upload_verify_clock["sleeps"] == []
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
+@pytest.mark.parametrize(
+    "mismatched_item",
+    [
+        pytest.param(
+            ItemRecord(
+                id="item-1",
+                key=f"{DOC_1_ID}-document.pdf",
+                status="completed",
+                chunks_count=1,
+                metadata={
+                    "document_id": DOC_2_ID,
+                    "document_name": "report.pdf",
+                },
+            ),
+            id="wrong-document-id",
+        ),
+        pytest.param(
+            item_record(status="completed", document_name="other.pdf"),
+            id="wrong-document-name",
+        ),
+        pytest.param(
+            ItemRecord(
+                id="item-1",
+                key=f"{DOC_2_ID}-document.pdf",
+                status="completed",
+                chunks_count=1,
+                metadata={
+                    "document_id": DOC_1_ID,
+                    "document_name": "report.pdf",
+                },
+            ),
+            id="wrong-key",
+        ),
+        pytest.param(
+            item_record(
+                status="completed",
+                warnings=[
+                    UploadWarning(
+                        code="custom_metadata_field_not_filterable",
+                        field="document_id",
+                        affects_document_id=True,
+                    )
+                ],
+            ),
+            id="not-filterable",
+        ),
+    ],
+)
+def test_upload_mismatched_or_unfilterable_item_never_accepted(
+    monkeypatch, registry, upload_verify_clock, mismatched_item
+):
+    factory = FakeClientFactory(
+        upload_result=uploaded_item(status="queued"),
+        lookup_responses=[mismatched_item],
+    )
+    monkeypatch.setattr(worker, "AISearchClient", factory)
+
+    with make_client({}) as client:
+        response = client.post(
+            "/upload-pdf",
+            files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
+    )
+    assert len(factory.lookup_calls) > 1
+    assert upload_verify_clock["now"] == pytest.approx(
+        worker._UPLOAD_VERIFY_WINDOW_SECONDS
+    )
+    assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
+
+
 def test_upload_missing_after_accepted_retries_revokes(
-    monkeypatch, registry
+    monkeypatch, registry, upload_verify_clock
 ):
     factory = FakeClientFactory(
         upload_result=uploaded_item(status="queued"),
@@ -1842,12 +2167,15 @@ def test_upload_missing_after_accepted_retries_revokes(
     assert response.json()["detail"] == (
         "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
     )
-    assert len(factory.lookup_calls) == 3
+    assert len(factory.lookup_calls) > 1
+    assert upload_verify_clock["now"] == pytest.approx(
+        worker._UPLOAD_VERIFY_WINDOW_SECONDS
+    )
     assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
 
 
 def test_upload_lookup_mismatch_and_unavailable_revoke(
-    monkeypatch, registry
+    monkeypatch, registry, upload_verify_clock
 ):
     factory = FakeClientFactory(
         upload_result=uploaded_item(status="queued"),
@@ -1860,7 +2188,10 @@ def test_upload_lookup_mismatch_and_unavailable_revoke(
             files={"file": ("report.pdf", PDF_BYTES, "application/pdf")},
         )
     assert mismatch.status_code == 502
-    assert len(factory.lookup_calls) == 1
+    assert len(factory.lookup_calls) > 1
+    assert upload_verify_clock["now"] == pytest.approx(
+        worker._UPLOAD_VERIFY_WINDOW_SECONDS
+    )
     assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
 
     registry.records[DOC_1_ID] = DocumentRecord(
@@ -1880,7 +2211,7 @@ def test_upload_lookup_mismatch_and_unavailable_revoke(
     assert unavailable.json()["detail"] == (
         "Không thể xác minh tài liệu trên Cloudflare AI Search."
     )
-    assert len(factory.lookup_calls) == 3
+    assert len(factory.lookup_calls) > 1
     assert registry.records[DOC_1_ID].revoked_at == REVOKED_AT
     assert TOKEN not in unavailable.text
 
@@ -2217,7 +2548,7 @@ def test_real_ai_client_ambiguous_upload_resolves_then_revokes(
         "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
     )
     assert calls["posts"] == 1
-    assert len(calls["gets"]) == 3
+    assert len(calls["gets"]) > 1
     assert all(
         request.url.params.get("key") == f"{DOC_1_ID}-document.pdf"
         for request in calls["gets"]

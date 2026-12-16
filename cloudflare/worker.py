@@ -36,6 +36,12 @@ from openrouter import (
     OpenRouterUnavailableError,
     build_rag_messages,
 )
+from rate_limit import (
+    ROUTE_DELTAS,
+    RateLimitExceededError,
+    RateLimiterUnavailableError,
+    enforce_rate_limit,
+)
 from document_names import (
     build_registry_item_key,
     canonical_document_name,
@@ -331,8 +337,9 @@ _MISSING_DOCUMENT_DETAIL = (
     "Không tìm thấy tài liệu với document_id đã cung cấp."
 )
 _TERMINAL_AI_SEARCH_STATUSES = frozenset({"error", "skipped", "outdated"})
-_UPLOAD_VERIFY_MAX_ATTEMPTS = 3
-_UPLOAD_VERIFY_RETRY_DELAY_SECONDS = 0.05
+_UPLOAD_VERIFY_WINDOW_SECONDS = 5.0
+_UPLOAD_VERIFY_INITIAL_DELAY_SECONDS = 0.1
+_UPLOAD_VERIFY_MAX_DELAY_SECONDS = 0.5
 _UPLOAD_VERIFICATION_DETAIL = (
     "Không thể xác minh tài liệu sau khi tải lên Cloudflare AI Search."
 )
@@ -340,13 +347,20 @@ _TERMINAL_INDEXING_DETAIL = (
     "Cloudflare AI Search không thể lập chỉ mục tài liệu."
 )
 
-
 def _invalid_token_http() -> HTTPException:
     return HTTPException(
         status_code=401,
         detail=_INVALID_TOKEN_DETAIL,
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+_RATE_LIMIT_EXCEEDED_DETAIL = (
+    "Bạn đã gửi quá nhiều yêu cầu. Vui lòng thử lại sau."
+)
+_RATE_LIMITER_UNAVAILABLE_DETAIL = (
+    "Dịch vụ giới hạn tần suất hiện không khả dụng. Vui lòng thử lại sau."
+)
 
 
 def _missing_document_http() -> HTTPException:
@@ -377,6 +391,34 @@ async def _authenticated_request(
     except InvalidTokenError as exc:
         raise _invalid_token_http() from exc
     return identity, token
+
+
+async def _enforce_rate_limit(
+    env: object,
+    identity: object,
+    route: str,
+) -> None:
+    try:
+        await enforce_rate_limit(
+            env,
+            getattr(identity, "subject", None),
+            ROUTE_DELTAS[route],
+        )
+    except RateLimitExceededError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=_RATE_LIMIT_EXCEEDED_DETAIL,
+        ) from exc
+    except RateLimiterUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=_RATE_LIMITER_UNAVAILABLE_DETAIL,
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=_RATE_LIMITER_UNAVAILABLE_DETAIL,
+        ) from exc
 
 
 @asynccontextmanager
@@ -470,10 +512,15 @@ def _item_filterable(item) -> bool:
     return getattr(item, "document_id_filterable", True) is not False
 
 
-async def _inspect_verified_item(ai_client, record):
+async def _inspect_verified_item(ai_client, record, *, timeout=None):
     expected_key = build_registry_item_key(record.document_id)
     try:
-        item = await ai_client.find_item_by_key(expected_key)
+        if timeout is None:
+            item = await ai_client.find_item_by_key(expected_key)
+        else:
+            item = await ai_client.find_item_by_key(
+                expected_key, timeout=timeout
+            )
     except AISearchError as exc:
         return None, "unavailable", exc
     if item is None:
@@ -496,18 +543,42 @@ async def _resolve_verified_item(ai_client, record):
     return item
 
 
+def _upload_verify_now() -> float:
+    return time.monotonic()
+
+
+async def _upload_verify_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
 async def _resolve_upload_item(ai_client, record):
-    """Tra cứu sau upload/outcome mơ hồ với retry nhỏ, có giới hạn."""
+    """Tra cứu sau upload trong cửa sổ có giới hạn.
+
+    Cloudflare có thể trả metadata trung gian ngay sau upload; retry cả
+    missing và mismatch tới deadline nhưng chỉ chấp nhận state ok (đúng key,
+    document_id, document_name và document_id filterable).
+    """
+    deadline = _upload_verify_now() + _UPLOAD_VERIFY_WINDOW_SECONDS
+    delay = _UPLOAD_VERIFY_INITIAL_DELAY_SECONDS
     last_error: Exception | None = None
-    for attempt in range(_UPLOAD_VERIFY_MAX_ATTEMPTS):
-        item, state, exc = await _inspect_verified_item(ai_client, record)
-        if state == "ok":
+    while True:
+        remaining = deadline - _upload_verify_now()
+        if remaining <= 0:
+            break
+        item, state, exc = await _inspect_verified_item(
+            ai_client, record, timeout=remaining
+        )
+        deadline_expired = _upload_verify_now() >= deadline
+        if state == "ok" and not deadline_expired:
             return item
-        if state == "mismatch":
-            return None
         last_error = exc
-        if attempt < _UPLOAD_VERIFY_MAX_ATTEMPTS - 1:
-            await asyncio.sleep(_UPLOAD_VERIFY_RETRY_DELAY_SECONDS)
+        if deadline_expired:
+            break
+        remaining = deadline - _upload_verify_now()
+        if remaining <= 0:
+            break
+        await _upload_verify_sleep(min(delay, remaining))
+        delay = min(delay * 2, _UPLOAD_VERIFY_MAX_DELAY_SECONDS)
     if last_error is not None:
         raise HTTPException(
             status_code=503,
@@ -718,6 +789,7 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
     """Upload PDF lên AI Search sau khi đã đăng ký ownership trong Supabase."""
     env = _worker_env(request)
     identity, access_token = await _authenticated_request(request, env)
+    await _enforce_rate_limit(env, identity, "/upload-pdf")
     filename = file.filename or ""
 
     try:
@@ -761,6 +833,7 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
                         document_id=record.document_id,
                         item_key=expected_key,
                         document_name=record.document_name,
+                        wait_for_completion=True,
                     )
                 except AISearchRejectedError as exc:
                     raise HTTPException(
@@ -875,6 +948,7 @@ async def documents(
     """
     env = _worker_env(request)
     identity, access_token = await _authenticated_request(request, env)
+    await _enforce_rate_limit(env, identity, "/documents")
     async with _registry_session(env) as registry:
         registry_page = await registry.list_owned_documents(
             access_token,
@@ -941,6 +1015,7 @@ async def search(request: Request, body: SearchRequest):
     """Tìm chunk trong đúng document người dùng sở hữu; không sinh câu trả lời."""
     env = _worker_env(request)
     identity, access_token = await _authenticated_request(request, env)
+    await _enforce_rate_limit(env, identity, "/api/search")
 
     async with _registry_session(env) as registry:
         record = await _get_active_owned_record(
@@ -993,6 +1068,7 @@ async def ask(request: Request, body: AskRequest):
     """Luồng RAG hoàn chỉnh: AI Search retrieval + OpenRouter generation."""
     env = _worker_env(request)
     identity, access_token = await _authenticated_request(request, env)
+    await _enforce_rate_limit(env, identity, "/ask")
 
     async with _registry_session(env) as registry:
         record = await _get_active_owned_record(

@@ -316,6 +316,53 @@ def test_binary_multipart_body_is_preserved():
     assert captured.body.data == body
 
 
+def test_unread_multipart_request_body_is_materialized_and_preserved():
+    metadata = "tai-lieu-thu-nghiem"
+    pdf_payload = (
+        b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+        b"\x00\x01\xff\xfe\n"
+    )
+
+    async def handler(request):
+        return FakeResponse(
+            200,
+            [("content-type", "application/json")],
+            b'{"ok":true}',
+        )
+
+    js = FakeJsApi(handler)
+    request = httpx.Request(
+        "POST",
+        "https://api.example.com/upload",
+        data={"document_name": metadata},
+        files={"file": ("report.pdf", pdf_payload, "application/pdf")},
+    )
+    content_type = request.headers["content-type"]
+    assert content_type.startswith("multipart/form-data; boundary=")
+    boundary = (
+        content_type.split("boundary=", 1)[1].strip().strip('"')
+    )
+    with pytest.raises(httpx.RequestNotRead):
+        _ = request.content
+
+    response = run_transport(js, request)
+
+    assert response.status_code == 200
+    captured = js.requests[0]
+    headers = {name.lower(): value for name, value in captured.headers.pairs}
+    assert headers["content-type"] == content_type
+
+    body = captured.body.data
+    assert f"--{boundary}".encode("ascii") in body
+    assert f"--{boundary}--".encode("ascii") in body
+    assert b'name="document_name"' in body
+    assert metadata.encode("utf-8") in body
+    assert b'name="file"' in body
+    assert b'filename="report.pdf"' in body
+    assert b"application/pdf" in body
+    assert pdf_payload in body
+
+
 def test_binary_response_body_is_converted():
     async def handler(request):
         return FakeResponse(

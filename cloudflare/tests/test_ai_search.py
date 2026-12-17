@@ -18,6 +18,8 @@ from ai_search import (  # noqa: E402
     AISearchError,
     AISearchRejectedError,
     AISearchUnavailableError,
+    MAX_ITEM_CHUNKS,
+    MAX_ITEM_CHUNK_TOTAL_TEXT_BYTES,
     MAX_PDF_SIZE,
     PDFValidationError,
     build_item_key,
@@ -1572,3 +1574,1329 @@ def test_upload_wait_for_completion_does_not_inherit_lookup_timeout():
     asyncio.run(scenario())
     assert seen["upload_timeout"]["read"] == pytest.approx(30.0)
     assert seen["lookup_timeout"]["read"] == pytest.approx(1.25)
+
+
+CHUNK_DOCUMENT_ID = "11111111-1111-4111-8111-111111111111"
+CHUNK_DOCUMENT_NAME = "report.pdf"
+CHUNK_ITEM_ID = "item-chunk-1"
+CHUNK_ITEM_KEY = f"{CHUNK_DOCUMENT_ID}-document.pdf"
+CHUNKS_PATH = ITEMS_PATH + f"/{CHUNK_ITEM_ID}/chunks"
+_UNSET = object()
+_REMOVE = object()
+
+
+def build_chunk_item(**overrides) -> dict:
+    item = {
+        "key": CHUNK_ITEM_KEY,
+        "metadata": {
+            "document_id": CHUNK_DOCUMENT_ID,
+            "document_name": CHUNK_DOCUMENT_NAME,
+        },
+        "timestamp": 1700000001,
+    }
+    for key, value in overrides.items():
+        if value is _REMOVE:
+            item.pop(key, None)
+        else:
+            item[key] = value
+    return item
+
+
+def build_chunk(index: int, **overrides) -> dict:
+    chunk = {
+        "id": f"chunk-{index}",
+        "text": f"chunk text {index}",
+        "item": build_chunk_item(timestamp=1700000000 + index),
+        "start_byte": index * 100,
+        "end_byte": index * 100 + 99,
+    }
+    for key, value in overrides.items():
+        if value is _REMOVE:
+            chunk.pop(key, None)
+        else:
+            chunk[key] = value
+    return chunk
+
+
+def chunks_payload(
+    chunks: list[dict],
+    *,
+    offset: int = 0,
+    limit: int = 100,
+    total: int | None = None,
+    count: int | None = None,
+    success: object = True,
+    result: object = _UNSET,
+    result_info: object = _UNSET,
+) -> dict:
+    payload: dict = {
+        "success": success,
+        "result": chunks if result is _UNSET else result,
+    }
+    if result_info is _UNSET:
+        payload["result_info"] = {
+            "count": len(chunks) if count is None else count,
+            "limit": limit,
+            "offset": offset,
+            "total": len(chunks) if total is None else total,
+        }
+    elif result_info is not _REMOVE:
+        payload["result_info"] = result_info
+    return payload
+
+
+async def list_chunks(client: AISearchClient, **kwargs):
+    return await client.list_item_chunks(
+        CHUNK_ITEM_ID,
+        CHUNK_ITEM_KEY,
+        CHUNK_DOCUMENT_ID,
+        kwargs.pop("document_name", CHUNK_DOCUMENT_NAME),
+        **kwargs,
+    )
+
+
+def run_item_chunks(handler, **kwargs):
+    return run_with_client(handler, lambda client: list_chunks(client, **kwargs))
+
+
+def capture_chunk_error(handler, **kwargs) -> AISearchError:
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchError) as exc_info:
+            await list_chunks(client, **kwargs)
+        return exc_info.value
+
+    return run_with_client(handler, action)
+
+
+def test_list_item_chunks_single_page_preserves_all_fields():
+    seen: list[httpx.Request] = []
+    media_chunk = build_chunk(
+        1,
+        media_start_ms=1000,
+        media_end_ms=2500,
+        source_media_type="audio",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.method == "GET"
+        assert request.url.path == CHUNKS_PATH
+        assert request.headers["authorization"] == f"Bearer {TOKEN}"
+        assert request.url.params["limit"] == "100"
+        assert request.url.params["offset"] == "0"
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [media_chunk], offset=0, limit=100, total=1
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+
+    assert len(seen) == 1
+    assert len(chunks) == 1
+    chunk = chunks[0]
+    assert chunk.chunk_id == "chunk-1"
+    assert chunk.id == "chunk-1"
+    assert chunk["chunk_id"] == "chunk-1"
+    assert chunk.text == "chunk text 1"
+    assert chunk.item_key == CHUNK_ITEM_KEY
+    assert chunk.item_metadata == {
+        "document_id": CHUNK_DOCUMENT_ID,
+        "document_name": CHUNK_DOCUMENT_NAME,
+    }
+    assert chunk.metadata == chunk.item_metadata
+    assert chunk.metadata_state == "valid"
+    assert chunk.item_metadata_state == "valid"
+    assert chunk.metadata_is_valid is True
+    assert chunk.metadata_verified is True
+    assert chunk.document_id == CHUNK_DOCUMENT_ID
+    assert chunk.document_name == CHUNK_DOCUMENT_NAME
+    assert chunk.item_timestamp == 1700000001.0
+    assert chunk.timestamp == 1700000001.0
+    assert chunk.start_byte == 100
+    assert chunk.end_byte == 199
+    assert chunk.media_start_ms == 1000
+    assert chunk.media_end_ms == 2500
+    assert chunk.source_media_type == "audio"
+    data = chunk.to_dict()
+    assert data["id"] == "chunk-1"
+    assert data["item_metadata"] == chunk.item_metadata
+    assert data["metadata_state"] == "valid"
+    assert data["metadata_verified"] is True
+
+
+def test_list_item_chunks_multi_page_offset_progression_and_order():
+    all_chunks = [build_chunk(index) for index in range(1, 6)]
+    offsets_requested: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        assert request.url.params["limit"] == "2"
+        offsets_requested.append(offset)
+        page = all_chunks[offset : offset + 2]
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                page, offset=offset, limit=2, total=5
+            ),
+        )
+
+    chunks = run_item_chunks(handler, page_size=2)
+
+    assert offsets_requested == [0, 2, 4]
+    assert [chunk.chunk_id for chunk in chunks] == [
+        f"chunk-{index}" for index in range(1, 6)
+    ]
+    assert len({chunk.chunk_id for chunk in chunks}) == 5
+    assert [chunk.start_byte for chunk in chunks] == [
+        100,
+        200,
+        300,
+        400,
+        500,
+    ]
+
+
+def test_list_item_chunks_accepts_limit_alias():
+    seen_params: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1)], offset=0, limit=2, total=1
+            ),
+        )
+
+    chunks = run_item_chunks(handler, limit=2)
+    assert len(chunks) == 1
+    assert seen_params == [{"limit": "2", "offset": "0"}]
+
+
+def test_list_item_chunks_empty_document():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url.params["offset"] == "0"
+        assert request.url.params["limit"] == "100"
+        return httpx.Response(
+            200,
+            json=chunks_payload([], offset=0, limit=100, total=0),
+        )
+
+    assert run_item_chunks(handler) == []
+    assert calls == 1
+
+
+def test_list_item_chunks_exactly_100_chunks_is_single_page():
+    all_chunks = [build_chunk(index) for index in range(1, 101)]
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url.params["offset"] == "0"
+        assert request.url.params["limit"] == "100"
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                all_chunks, offset=0, limit=100, total=100
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+    assert calls == 1
+    assert len(chunks) == 100
+    assert [chunk.chunk_id for chunk in chunks] == [
+        f"chunk-{index}" for index in range(1, 101)
+    ]
+
+
+def test_list_item_chunks_more_than_100_chunks_paginates_without_loss():
+    all_chunks = [build_chunk(index) for index in range(1, 251)]
+    offsets_requested: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        offsets_requested.append(offset)
+        assert request.url.params["limit"] == "100"
+        page = all_chunks[offset : offset + 100]
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                page, offset=offset, limit=100, total=250
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+    assert offsets_requested == [0, 100, 200]
+    assert len(chunks) == 250
+    assert len({chunk.chunk_id for chunk in chunks}) == 250
+    assert [chunk.chunk_id for chunk in chunks] == [
+        f"chunk-{index}" for index in range(1, 251)
+    ]
+
+
+@pytest.mark.parametrize(
+    "result_info",
+    [
+        pytest.param(_REMOVE, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param([], id="list"),
+        pytest.param("bad-info", id="string"),
+    ],
+)
+def test_list_item_chunks_missing_or_invalid_result_info(result_info):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1)], result_info=result_info
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert isinstance(error, AISearchError)
+    assert error.reason_code in {
+        "provider_chunks_result_info_missing",
+        "provider_chunks_result_info_invalid",
+    }
+    assert "bad-info" not in str(error)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        pytest.param("count", _REMOVE, id="count-missing"),
+        pytest.param("count", None, id="count-null"),
+        pytest.param("count", -1, id="count-negative"),
+        pytest.param("count", 1.0, id="count-float"),
+        pytest.param("count", True, id="count-bool"),
+        pytest.param("count", "1", id="count-string"),
+        pytest.param("limit", _REMOVE, id="limit-missing"),
+        pytest.param("limit", -1, id="limit-negative"),
+        pytest.param("offset", _REMOVE, id="offset-missing"),
+        pytest.param("offset", -1, id="offset-negative"),
+        pytest.param("total", _REMOVE, id="total-missing"),
+        pytest.param("total", -1, id="total-negative"),
+        pytest.param("total", "1", id="total-string"),
+        pytest.param("total", False, id="total-bool"),
+    ],
+)
+def test_list_item_chunks_malformed_result_info_fields(field, bad_value):
+    def handler(request: httpx.Request) -> httpx.Response:
+        info = {
+            "count": 1,
+            "limit": 100,
+            "offset": 0,
+            "total": 1,
+        }
+        if bad_value is _REMOVE:
+            info.pop(field, None)
+        else:
+            info[field] = bad_value
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1)], result_info=info
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunks_result_info_invalid"
+
+
+@pytest.mark.parametrize(
+    ("success_value", "error_type", "reason_code"),
+    [
+        pytest.param(_REMOVE, AISearchError, "provider_chunks_invalid_success", id="missing"),
+        pytest.param("true", AISearchError, "provider_chunks_invalid_success", id="string"),
+        pytest.param(1, AISearchError, "provider_chunks_invalid_success", id="int"),
+        pytest.param(None, AISearchError, "provider_chunks_invalid_success", id="null"),
+        pytest.param(False, AISearchRejectedError, "provider_success_false", id="false"),
+    ],
+)
+def test_list_item_chunks_invalid_success_flag(
+    success_value, error_type, reason_code
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = chunks_payload([build_chunk(1)])
+        if success_value is _REMOVE:
+            payload.pop("success", None)
+        else:
+            payload["success"] = success_value
+        return httpx.Response(200, json=payload)
+
+    async def action(client: AISearchClient):
+        with pytest.raises(error_type) as exc_info:
+            await list_chunks(client)
+        return exc_info.value
+
+    error = run_with_client(handler, action)
+    assert error.reason_code == reason_code
+    assert TOKEN not in str(error)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param(_REMOVE, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param({}, id="object"),
+        pytest.param("chunks", id="string"),
+        pytest.param(123, id="integer"),
+    ],
+)
+def test_list_item_chunks_invalid_result_shape(result):
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = chunks_payload(
+            [build_chunk(1)], result=result
+        )
+        if result is _REMOVE:
+            payload.pop("result", None)
+        return httpx.Response(200, json=payload)
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunks_result_not_array"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        pytest.param(_REMOVE, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param(123, id="integer"),
+        pytest.param(True, id="bool"),
+        pytest.param([], id="list"),
+    ],
+)
+def test_list_item_chunks_rejects_missing_or_invalid_chunk_id(bad_id):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1, id=bad_id)],
+                offset=0,
+                limit=100,
+                total=1,
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_id_invalid"
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        pytest.param(_REMOVE, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param(123, id="integer"),
+        pytest.param(True, id="bool"),
+        pytest.param(["text"], id="list"),
+    ],
+)
+def test_list_item_chunks_rejects_missing_or_invalid_text(bad_text):
+    secret = "confidential-chunk-text"
+    chunks = [build_chunk(1, text=bad_text)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(chunks),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_text_invalid"
+    assert str(error)
+    assert secret not in str(error)
+
+
+def test_list_item_chunks_invalid_chunk_validation_error_hides_chunk_text():
+    secret = "confidential-chunk-text-value"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1, id=123, text=secret)]
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert secret not in str(error)
+    assert TOKEN not in str(error)
+
+
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        pytest.param(_REMOVE, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param([], id="list"),
+        pytest.param("item", id="string"),
+        pytest.param(123, id="integer"),
+    ],
+)
+def test_list_item_chunks_rejects_missing_or_invalid_item_object(bad_item):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload([build_chunk(1, item=bad_item)]),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_item_invalid"
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        pytest.param(_REMOVE, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param(123, id="integer"),
+        pytest.param(True, id="bool"),
+    ],
+)
+def test_list_item_chunks_rejects_missing_or_invalid_item_key(bad_key):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1, item=build_chunk_item(key=bad_key))]
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_item_key_invalid"
+
+
+def test_list_item_chunks_missing_metadata_is_preserved_not_fabricated():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(
+                        1, item=build_chunk_item(metadata=_REMOVE)
+                    )
+                ]
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+    chunk = chunks[0]
+    assert chunk.item_metadata is None
+    assert chunk.metadata is None
+    assert chunk.metadata_state == "missing"
+    assert chunk.metadata_is_missing is True
+    assert chunk.metadata_is_null is False
+    assert chunk.metadata_is_valid is False
+    assert chunk.metadata_verified is False
+    assert chunk.document_id is None
+    assert chunk.document_name is None
+
+
+def test_list_item_chunks_null_metadata_preserves_unavailable_state():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1, item=build_chunk_item(metadata=None))]
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+    chunk = chunks[0]
+    assert chunk.item_metadata is None
+    assert chunk.metadata_state == "null"
+    assert chunk.metadata_is_null is True
+    assert chunk.metadata_is_missing is False
+    assert chunk.metadata_is_valid is False
+    assert chunk.metadata_verified is False
+    assert chunk.document_id is None
+    assert chunk.document_name is None
+
+
+def test_list_item_chunks_empty_metadata_object_is_unverified():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1, item=build_chunk_item(metadata={}))]
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+    chunk = chunks[0]
+    assert chunk.item_metadata == {}
+    assert chunk.metadata_state == "valid"
+    assert chunk.metadata_verified is False
+    assert chunk.document_id is None
+    assert chunk.document_name is None
+
+
+def test_list_item_chunks_partial_metadata_is_preserved_and_not_verified():
+    partial_metadata = {"document_id": CHUNK_DOCUMENT_ID}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(
+                        1,
+                        item=build_chunk_item(
+                            metadata=partial_metadata
+                        ),
+                    )
+                ]
+            ),
+        )
+
+    chunks = run_item_chunks(handler)
+    chunk = chunks[0]
+    assert chunk.item_metadata == partial_metadata
+    assert chunk.item_metadata == {
+        "document_id": CHUNK_DOCUMENT_ID,
+    }
+    assert chunk.metadata_state == "valid"
+    assert chunk.metadata_verified is False
+    assert chunk.document_id == CHUNK_DOCUMENT_ID
+    assert chunk.document_name is None
+
+
+@pytest.mark.parametrize(
+    "bad_metadata",
+    [
+        pytest.param([], id="list"),
+        pytest.param("secret-metadata-value", id="string"),
+        pytest.param(123, id="integer"),
+        pytest.param(True, id="bool"),
+    ],
+)
+def test_list_item_chunks_rejects_malformed_non_null_metadata(bad_metadata):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(
+                        1,
+                        item=build_chunk_item(
+                            metadata=bad_metadata
+                        ),
+                    )
+                ]
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_metadata_invalid"
+    assert "secret-metadata-value" not in str(error)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "reason_code", "secret"),
+    [
+        pytest.param(
+            {
+                "document_id": "22222222-2222-4222-8222-222222222222",
+                "document_name": CHUNK_DOCUMENT_NAME,
+            },
+            "provider_chunk_metadata_document_id_mismatch",
+            "22222222-2222-4222-8222-222222222222",
+            id="wrong-document-id",
+        ),
+        pytest.param(
+            {
+                "document_id": 123,
+                "document_name": CHUNK_DOCUMENT_NAME,
+            },
+            "provider_chunk_metadata_document_id_mismatch",
+            "123",
+            id="invalid-document-id-type",
+        ),
+        pytest.param(
+            {
+                "document_id": CHUNK_DOCUMENT_ID,
+                "document_name": "other-secret-name.pdf",
+            },
+            "provider_chunk_metadata_document_name_mismatch",
+            "other-secret-name.pdf",
+            id="wrong-document-name",
+        ),
+    ],
+)
+def test_list_item_chunks_rejects_mismatched_ownership_metadata(
+    metadata, reason_code, secret
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(
+                        1,
+                        item=build_chunk_item(metadata=metadata),
+                    )
+                ]
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == reason_code
+    assert secret not in str(error)
+    assert TOKEN not in str(error)
+
+
+def test_list_item_chunks_rejects_wrong_item_key():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(
+                        1,
+                        item=build_chunk_item(
+                            key="other-secret-item-key"
+                        ),
+                    )
+                ]
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_item_key_mismatch"
+    assert "other-secret-item-key" not in str(error)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason_code"),
+    [
+        pytest.param(
+            {"start_byte": -1},
+            "provider_chunk_start_byte_invalid",
+            id="negative-start",
+        ),
+        pytest.param(
+            {"start_byte": "100"},
+            "provider_chunk_start_byte_invalid",
+            id="string-start",
+        ),
+        pytest.param(
+            {"start_byte": True},
+            "provider_chunk_start_byte_invalid",
+            id="bool-start",
+        ),
+        pytest.param(
+            {"start_byte": 1.5},
+            "provider_chunk_start_byte_invalid",
+            id="fractional-start",
+        ),
+        pytest.param(
+            {"end_byte": -1},
+            "provider_chunk_end_byte_invalid",
+            id="negative-end",
+        ),
+        pytest.param(
+            {"end_byte": "200"},
+            "provider_chunk_end_byte_invalid",
+            id="string-end",
+        ),
+        pytest.param(
+            {"end_byte": False},
+            "provider_chunk_end_byte_invalid",
+            id="bool-end",
+        ),
+        pytest.param(
+            {"start_byte": 250, "end_byte": 199},
+            "provider_chunk_byte_offset_invalid",
+            id="start-after-end",
+        ),
+    ],
+)
+def test_list_item_chunks_rejects_invalid_byte_offsets(overrides, reason_code):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload([build_chunk(1, **overrides)]),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == reason_code
+
+
+def test_list_item_chunks_accepts_null_optional_offsets_and_timestamp():
+    def handler(request: httpx.Request) -> httpx.Response:
+        chunk = build_chunk(
+            1,
+            start_byte=None,
+            end_byte=None,
+            item=build_chunk_item(timestamp=None),
+        )
+        return httpx.Response(
+            200,
+            json=chunks_payload([chunk]),
+        )
+
+    chunks = run_item_chunks(handler)
+    chunk = chunks[0]
+    assert chunk.start_byte is None
+    assert chunk.end_byte is None
+    assert chunk.item_timestamp is None
+
+
+@pytest.mark.parametrize(
+    "bad_timestamp",
+    [
+        pytest.param(10**400, id="huge-positive-integer"),
+        pytest.param(-(10**400), id="huge-negative-integer"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="infinity"),
+        pytest.param(float("-inf"), id="negative-infinity"),
+        pytest.param("1700000000", id="string"),
+        pytest.param("", id="empty-string"),
+        pytest.param(True, id="bool-true"),
+        pytest.param(False, id="bool-false"),
+    ],
+)
+def test_list_item_chunks_rejects_invalid_item_timestamp(bad_timestamp):
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = chunks_payload(
+            [
+                build_chunk(
+                    1,
+                    item=build_chunk_item(timestamp=bad_timestamp),
+                )
+            ]
+        )
+        return httpx.Response(
+            200,
+            content=json.dumps(
+                payload, allow_nan=True
+            ).encode("utf-8"),
+            headers={"content-type": "application/json"},
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_timestamp_invalid"
+    assert TOKEN not in str(error)
+    if isinstance(bad_timestamp, str) and bad_timestamp:
+        assert bad_timestamp not in str(error)
+    if isinstance(bad_timestamp, int) and not isinstance(bad_timestamp, bool):
+        assert str(abs(bad_timestamp)) not in str(error)
+
+
+def test_list_item_chunks_enforces_aggregate_text_limit_across_pages():
+    calls: list[int] = []
+    first_text = "a" * (MAX_ITEM_CHUNK_TOTAL_TEXT_BYTES - 1)
+    second_text = "漢"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        if offset == 0:
+            chunk = build_chunk(1, text=first_text)
+            return httpx.Response(
+                200,
+                json=chunks_payload(
+                    [chunk], offset=0, limit=1, total=2
+                ),
+            )
+        chunk = build_chunk(2, text=second_text)
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [chunk], offset=1, limit=1, total=2
+            ),
+        )
+
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchError) as exc_info:
+            await list_chunks(client, page_size=1)
+        return exc_info.value
+
+    error = run_with_client(handler, action)
+    assert error.reason_code == "provider_chunks_text_limit_exceeded"
+    assert first_text not in str(error)
+    assert second_text not in str(error)
+    assert len(str(error)) < 500
+    assert calls == [0, 1]
+
+
+def test_list_item_chunks_counts_utf8_text_bytes_at_exact_limit(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "ai_search.MAX_ITEM_CHUNK_TOTAL_TEXT_BYTES", 4
+    )
+    seen_offsets: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        seen_offsets.append(offset)
+        text = "ab" if offset == 0 else "é"
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(offset + 1, text=text)],
+                offset=offset,
+                limit=1,
+                total=2,
+            ),
+        )
+
+    chunks = run_item_chunks(handler, page_size=1)
+    assert seen_offsets == [0, 1]
+    assert [chunk.text for chunk in chunks] == ["ab", "é"]
+
+
+def test_list_item_chunks_rejects_invalid_media_fields():
+    def bad_timing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(
+                        1,
+                        media_start_ms=500,
+                        media_end_ms=100,
+                    )
+                ]
+            ),
+        )
+
+    assert (
+        capture_chunk_error(bad_timing_handler).reason_code
+        == "provider_chunk_media_timing_invalid"
+    )
+
+    def bad_type_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1, source_media_type="image")]
+            ),
+        )
+
+    assert (
+        capture_chunk_error(bad_type_handler).reason_code
+        == "provider_chunk_media_type_invalid"
+    )
+
+
+def test_list_item_chunks_rejects_duplicate_chunk_ids_across_pages():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        if offset == 0:
+            chunk = build_chunk(1, id="duplicate-id")
+        else:
+            chunk = build_chunk(2, id="duplicate-id")
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [chunk], offset=offset, limit=1, total=2
+            ),
+        )
+
+    error = capture_chunk_error(handler, page_size=1)
+    assert error.reason_code == "provider_chunk_duplicate_id"
+    assert calls == [0, 1]
+
+
+def test_list_item_chunks_rejects_duplicate_chunk_ids_within_page():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [
+                    build_chunk(1, id="same-id"),
+                    build_chunk(2, id="same-id"),
+                ]
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunk_duplicate_id"
+
+
+def test_list_item_chunks_rejects_inconsistent_total_across_pages():
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        total = 2 if offset == 0 else 3
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(offset + 1)],
+                offset=offset,
+                limit=1,
+                total=total,
+            ),
+        )
+
+    error = capture_chunk_error(handler, page_size=1)
+    assert error.reason_code == "provider_chunks_total_inconsistent"
+
+
+@pytest.mark.parametrize(
+    ("result_info", "reason_code"),
+    [
+        pytest.param(
+            {"count": 1, "limit": 100, "offset": 1, "total": 1},
+            "provider_chunks_result_info_invalid",
+            id="offset-mismatch",
+        ),
+        pytest.param(
+            {"count": 1, "limit": 50, "offset": 0, "total": 1},
+            "provider_chunks_result_info_invalid",
+            id="limit-mismatch",
+        ),
+        pytest.param(
+            {"count": 2, "limit": 100, "offset": 0, "total": 1},
+            "provider_chunks_count_inconsistent",
+            id="count-mismatch-length",
+        ),
+        pytest.param(
+            {"count": 1, "limit": 100, "offset": 2, "total": 2},
+            "provider_chunks_result_info_invalid",
+            id="offset-mismatch-other",
+        ),
+    ],
+)
+def test_list_item_chunks_rejects_malformed_page_pagination_fields(
+    result_info, reason_code
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1)], result_info=result_info
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == reason_code
+
+
+def test_list_item_chunks_rejects_count_past_total():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1), build_chunk(2)],
+                offset=0,
+                limit=100,
+                total=1,
+                count=2,
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunks_count_inconsistent"
+
+
+def test_list_item_chunks_rejects_non_progressing_empty_page():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [], offset=offset, limit=100, total=2
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunks_pagination_stalled"
+    assert calls == [0]
+
+
+def test_list_item_chunks_rejects_non_progressing_later_page():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        if offset == 0:
+            return httpx.Response(
+                200,
+                json=chunks_payload(
+                    [build_chunk(1)],
+                    offset=0,
+                    limit=1,
+                    total=2,
+                ),
+            )
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [], offset=1, limit=1, total=2
+            ),
+        )
+
+    error = capture_chunk_error(handler, page_size=1)
+    assert error.reason_code == "provider_chunks_pagination_stalled"
+    assert calls == [0, 1]
+
+
+def test_list_item_chunks_rejects_unreasonable_total_before_extra_requests():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(1)],
+                offset=0,
+                limit=100,
+                total=MAX_ITEM_CHUNKS + 1,
+            ),
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.reason_code == "provider_chunks_limit_exceeded"
+    assert calls == 1
+
+
+def test_list_item_chunks_rejects_when_page_limit_reached(monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr("ai_search.MAX_ITEM_CHUNK_PAGES", 1)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        return httpx.Response(
+            200,
+            json=chunks_payload(
+                [build_chunk(offset + 1)],
+                offset=offset,
+                limit=1,
+                total=2,
+            ),
+        )
+
+    error = capture_chunk_error(handler, page_size=1)
+    assert error.reason_code == "provider_chunks_page_limit"
+    assert calls == [0]
+
+
+def test_list_item_chunks_failure_on_later_page_returns_no_partial_result():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        calls.append(offset)
+        if offset == 0:
+            return httpx.Response(
+                200,
+                json=chunks_payload(
+                    [build_chunk(1)],
+                    offset=0,
+                    limit=1,
+                    total=2,
+                ),
+            )
+        return httpx.Response(
+            503,
+            json={
+                "success": False,
+                "errors": [{"message": "later page unavailable"}],
+            },
+        )
+
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchUnavailableError) as exc_info:
+            await list_chunks(client, page_size=1)
+        return exc_info.value
+
+    error = run_with_client(handler, action)
+    assert error.status_code == 503
+    assert calls == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [
+        pytest.param(404, AISearchRejectedError, id="404"),
+        pytest.param(429, AISearchUnavailableError, id="429"),
+        pytest.param(500, AISearchUnavailableError, id="500"),
+        pytest.param(503, AISearchUnavailableError, id="503"),
+    ],
+)
+def test_list_item_chunks_http_error_classification_and_sanitization(
+    status, error_type
+):
+    secret = "sensitive-upstream-response-body-secret"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            json={
+                "success": False,
+                "errors": [{"code": 123, "message": "upstream failure"}],
+                "sensitive_body": secret,
+            },
+        )
+
+    async def action(client: AISearchClient):
+        with pytest.raises(error_type) as exc_info:
+            await list_chunks(client)
+        return exc_info.value
+
+    error = run_with_client(handler, action)
+    assert isinstance(error, error_type)
+    assert error.status_code == status
+    assert secret not in str(error)
+    assert TOKEN not in str(error)
+    assert "Bearer" not in str(error)
+
+
+def test_list_item_chunks_plain_text_error_body_is_not_exposed():
+    secret = "raw-sensitive-plain-body-secret"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            content=secret.encode("utf-8"),
+            headers={"content-type": "text/plain"},
+        )
+
+    error = capture_chunk_error(handler)
+    assert error.status_code == 404
+    assert secret not in str(error)
+    assert TOKEN not in str(error)
+
+
+@pytest.mark.parametrize(
+    "exception_factory",
+    [
+        pytest.param(
+            lambda request: httpx.ReadTimeout(
+                "sensitive-timeout-detail", request=request
+            ),
+            id="timeout",
+        ),
+        pytest.param(
+            lambda request: httpx.ConnectError(
+                "sensitive-connect-detail", request=request
+            ),
+            id="connection",
+        ),
+    ],
+)
+def test_list_item_chunks_transport_failures_are_unavailable_and_safe(
+    exception_factory,
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exception_factory(request)
+
+    async def action(client: AISearchClient):
+        with pytest.raises(AISearchUnavailableError) as exc_info:
+            await list_chunks(client)
+        return exc_info.value
+
+    error = run_with_client(handler, action)
+    assert TOKEN not in str(error)
+    assert "sensitive-timeout-detail" not in str(error)
+    assert "sensitive-connect-detail" not in str(error)
+
+
+@pytest.mark.parametrize(
+    "bad_item_id",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param(None, id="null"),
+        pytest.param(123, id="integer"),
+        pytest.param("../other", id="path-traversal"),
+        pytest.param("..", id="dot-dot"),
+        pytest.param(".", id="dot"),
+        pytest.param("item/other", id="slash"),
+        pytest.param("item\\other", id="backslash"),
+        pytest.param("item\nother", id="control-character"),
+    ],
+)
+def test_list_item_chunks_rejects_invalid_item_id_before_http(bad_item_id):
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    async def action(client: AISearchClient):
+        with pytest.raises(ValueError):
+            await client.list_item_chunks(
+                bad_item_id,
+                CHUNK_ITEM_KEY,
+                CHUNK_DOCUMENT_ID,
+                CHUNK_DOCUMENT_NAME,
+            )
+
+    run_with_client(handler, action)
+    assert calls == 0
+
+
+def test_list_item_chunks_rejects_invalid_arguments_before_http():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    async def action(client: AISearchClient):
+        invalid_calls = [
+            (CHUNK_ITEM_ID, "", CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {}),
+            (CHUNK_ITEM_ID, "   ", CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {}),
+            (CHUNK_ITEM_ID, None, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, "", CHUNK_DOCUMENT_NAME, {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, "   ", CHUNK_DOCUMENT_NAME, {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, None, CHUNK_DOCUMENT_NAME, {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, "", {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, "   ", {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, 123, {}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"page_size": 0}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"page_size": 101}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"page_size": True}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"page_size": "10"}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"limit": 0}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"limit": 101}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"page_size": 2, "limit": 3}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"timeout": 0}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"timeout": -1}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"timeout": True}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"timeout": float("nan")}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"timeout": float("inf")}),
+            (CHUNK_ITEM_ID, CHUNK_ITEM_KEY, CHUNK_DOCUMENT_ID, CHUNK_DOCUMENT_NAME, {"timeout": "1"}),
+        ]
+        for item_id, item_key, document_id, document_name, kwargs in invalid_calls:
+            with pytest.raises(ValueError):
+                await client.list_item_chunks(
+                    item_id,
+                    item_key,
+                    document_id,
+                    document_name,
+                    **kwargs,
+                )
+
+    run_with_client(handler, action)
+    assert calls == 0

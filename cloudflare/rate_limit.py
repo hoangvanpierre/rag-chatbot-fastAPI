@@ -20,6 +20,8 @@ MAX_SUBJECT_LENGTH = 256
 # Trọng số dùng chung một allowance cho các route tốn kém.
 ROUTE_DELTAS = {
     "/documents": 1,
+    "/summary-jobs/{job_id}": 1,
+    "/documents/{document_id}/summary": 5,
     "/api/search": 4,
     "/upload-pdf": 5,
     "/ask": 10,

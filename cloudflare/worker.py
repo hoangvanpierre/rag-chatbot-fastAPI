@@ -9,6 +9,9 @@ và ánh xạ lỗi sang HTTP an toàn.
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import inspect
 import json
 import time
 
@@ -67,6 +70,20 @@ from supabase_documents import (
     DocumentRegistryUnavailableError,
     DocumentRegistryValidationError,
 )
+from supabase_summary_jobs import (
+    SummaryJobsBackendAuthError,
+    SummaryJobsClient,
+    SummaryJobsConfigError,
+    SummaryJobsConflictError,
+    SummaryJobsError,
+    SummaryJobsForbiddenError,
+    SummaryJobsUnauthorizedError,
+    SummaryJobsUnavailableError,
+    SummaryJobsValidationError,
+    validate_document_id,
+    validate_job_id,
+)
+from summary_workflow import SummaryWorkflow  # exported for Workers binding
 
 app = FastAPI(title="RAG Chatbot Cloudflare Prototype", debug=False)
 
@@ -349,6 +366,32 @@ _TERMINAL_INDEXING_DETAIL = (
     "Cloudflare AI Search không thể lập chỉ mục tài liệu."
 )
 
+SUMMARY_JOB_CREATE_ROUTE = "/documents/{document_id}/summary"
+SUMMARY_JOB_GET_ROUTE = "/summary-jobs/{job_id}"
+SUMMARY_WORKFLOW_BINDING = "SUMMARY_WORKFLOW"
+_WORKFLOW_DISPATCH_FAILED_CODE = "workflow_dispatch_failed"
+_MISSING_SUMMARY_JOB_DETAIL = (
+    "Không tìm thấy công việc tóm tắt với job_id đã cung cấp."
+)
+_SUMMARY_DOCUMENT_NOT_READY_DETAIL = (
+    "Tài liệu chưa sẵn sàng để tóm tắt."
+)
+_SUMMARY_SERVICE_CONFIG_DETAIL = (
+    "Dịch vụ tóm tắt chưa được cấu hình trên Worker."
+)
+_SUMMARY_SERVICE_UNAVAILABLE_DETAIL = (
+    "Dịch vụ tóm tắt hiện không khả dụng."
+)
+_SUMMARY_ACCESS_DENIED_DETAIL = (
+    "Không có quyền truy cập công việc tóm tắt."
+)
+_SUMMARY_UPSTREAM_ERROR_DETAIL = (
+    "Không thể truy cập dữ liệu tóm tắt."
+)
+_SUMMARY_DISPATCH_FAILED_DETAIL = (
+    "Không thể khởi động quy trình tóm tắt."
+)
+
 _UPLOAD_DIAG_PREFIX = "[rag-upload-diag]"
 
 
@@ -476,6 +519,12 @@ def _missing_document_http() -> HTTPException:
     return HTTPException(status_code=404, detail=_MISSING_DOCUMENT_DETAIL)
 
 
+def _missing_summary_job_http() -> HTTPException:
+    return HTTPException(
+        status_code=404, detail=_MISSING_SUMMARY_JOB_DETAIL
+    )
+
+
 async def _authenticated_request(
     request: Request,
     env: object,
@@ -559,6 +608,421 @@ async def _registry_session(env: object):
             status_code=502,
             detail="Không thể truy cập kho tài liệu.",
         ) from exc
+
+
+@asynccontextmanager
+async def _summary_jobs_session(env: object):
+    try:
+        async with SummaryJobsClient.from_env(env) as jobs:
+            yield jobs
+    except SummaryJobsConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=_SUMMARY_SERVICE_CONFIG_DETAIL,
+        ) from exc
+    except SummaryJobsBackendAuthError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=_SUMMARY_SERVICE_UNAVAILABLE_DETAIL,
+        ) from exc
+    except SummaryJobsUnauthorizedError as exc:
+        raise _invalid_token_http() from exc
+    except SummaryJobsForbiddenError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail=_SUMMARY_ACCESS_DENIED_DETAIL,
+        ) from exc
+    except SummaryJobsConflictError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=_SUMMARY_SERVICE_UNAVAILABLE_DETAIL,
+        ) from exc
+    except SummaryJobsValidationError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=_SUMMARY_UPSTREAM_ERROR_DETAIL,
+        ) from exc
+    except SummaryJobsUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=_SUMMARY_SERVICE_UNAVAILABLE_DETAIL,
+        ) from exc
+    except SummaryJobsError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=_SUMMARY_UPSTREAM_ERROR_DETAIL,
+        ) from exc
+
+
+WORKFLOW_LOOKUP_ACTIVE = "active"
+WORKFLOW_LOOKUP_NON_TERMINAL = WORKFLOW_LOOKUP_ACTIVE
+WORKFLOW_LOOKUP_TERMINAL = "terminal"
+WORKFLOW_LOOKUP_NOT_FOUND = "not_found"
+WORKFLOW_LOOKUP_UNKNOWN = "unknown"
+_WORKFLOW_NON_TERMINAL_STATUSES = frozenset(
+    {"queued", "running", "waiting", "waitingforpause", "paused"}
+)
+_WORKFLOW_TERMINAL_STATUSES = frozenset(
+    {"complete", "errored", "terminated"}
+)
+_WORKFLOW_TERMINAL_RECONCILE_CODE = "workflow_instance_terminal"
+
+DISPATCH_RECONCILIATION_CONFIRMED_FAILED = "confirmed_failed"
+DISPATCH_RECONCILIATION_ALREADY_TERMINAL = "already_terminal"
+DISPATCH_RECONCILIATION_UNCONFIRMED = "active_unconfirmed"
+DISPATCH_RECONCILIATION_MISSING_OR_MISMATCH = "missing_or_mismatch"
+DISPATCH_RECONCILIATION_UNAVAILABLE = "database_unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchReconciliationResult:
+    outcome: str
+    error: BaseException | None = None
+
+
+class _SummaryWorkflowDispatchError(Exception):
+    """Lỗi dispatch Workflow đã làm sạch, không chứa chi tiết upstream."""
+
+    def __init__(self, code: str, *, mark_job_failed: bool = True) -> None:
+        super().__init__(code)
+        self.code = code
+        self.mark_job_failed = mark_job_failed
+
+
+class _SummaryWorkflowTerminalError(Exception):
+    """Instance Workflow đã dừng ở trạng thái terminal."""
+
+    def __init__(self, workflow_status: str | None = None) -> None:
+        super().__init__("workflow_instance_terminal")
+        self.workflow_status = workflow_status
+
+
+def _binding_from_env(env: object, name: str) -> object | None:
+    if env is None:
+        return None
+    if isinstance(env, Mapping):
+        return env.get(name)
+    try:
+        return getattr(env, name, None)
+    except Exception:
+        return None
+
+
+def _workflow_options(options: Mapping[str, object]) -> object:
+    try:
+        from js import JSON as js_json  # type: ignore[import-not-found]
+    except Exception:
+        return dict(options)
+    try:
+        return js_json.parse(
+            json.dumps(dict(options), separators=(",", ":"))
+        )
+    except Exception as exc:
+        raise _SummaryWorkflowDispatchError(
+            "options_conversion_failed"
+        ) from exc
+
+
+async def _await_maybe(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _is_workflow_not_found_error(exc: BaseException) -> bool:
+    """Nhận diện đúng WorkflowError với mã ``instance.not_found`` của runtime.
+
+    Runtime workerd tạo lỗi dạng
+    ``new Error('(instance.not_found) Instance does not exist')`` với
+    ``name == "WorkflowError"``. Không suy đoán từ message của exception khác.
+    """
+    name = getattr(exc, "name", None)
+    if name != "WorkflowError":
+        return False
+    code = getattr(exc, "code", None)
+    if code == "instance.not_found":
+        return True
+    message = getattr(exc, "message", None)
+    if not isinstance(message, str):
+        message = str(exc)
+    return message.strip().startswith("(instance.not_found)")
+
+
+def _extract_workflow_status(status_result: object) -> str | None:
+    if isinstance(status_result, Mapping):
+        raw = status_result.get("status")
+    elif isinstance(status_result, str):
+        raw = status_result
+    else:
+        raw = getattr(status_result, "status", None)
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip().lower()
+    return normalized or None
+
+
+async def _classify_workflow_instance(
+    binding: object, job_id: str
+) -> str:
+    """Phân loại instance: active/non-terminal, terminal, not_found, unknown."""
+    getter = getattr(binding, "get", None)
+    if not callable(getter):
+        return WORKFLOW_LOOKUP_UNKNOWN
+    try:
+        instance = await _await_maybe(getter(job_id))
+    except Exception as exc:
+        if _is_workflow_not_found_error(exc):
+            return WORKFLOW_LOOKUP_NOT_FOUND
+        return WORKFLOW_LOOKUP_UNKNOWN
+    # Runtime contract của Workflow.get() là trả về WorkflowInstance hoặc ném
+    # WorkflowError(instance.not_found); giá trị None không phải bằng chứng
+    # not-found được tài liệu hóa.
+    if instance is None:
+        return WORKFLOW_LOOKUP_UNKNOWN
+
+    status_member = getattr(instance, "status", None)
+    if callable(status_member):
+        try:
+            status_result = await _await_maybe(status_member())
+        except Exception:
+            return WORKFLOW_LOOKUP_UNKNOWN
+    elif isinstance(status_member, str):
+        status_result = status_member
+    else:
+        return WORKFLOW_LOOKUP_UNKNOWN
+
+    workflow_status = _extract_workflow_status(status_result)
+    if workflow_status in _WORKFLOW_NON_TERMINAL_STATUSES:
+        return WORKFLOW_LOOKUP_ACTIVE
+    if workflow_status in _WORKFLOW_TERMINAL_STATUSES:
+        return WORKFLOW_LOOKUP_TERMINAL
+    return WORKFLOW_LOOKUP_UNKNOWN
+
+
+async def _dispatch_summary_workflow(env: object, job: object) -> None:
+    binding = _binding_from_env(env, SUMMARY_WORKFLOW_BINDING)
+    if binding is None:
+        raise _SummaryWorkflowDispatchError("missing_binding")
+    create = getattr(binding, "create", None)
+    if not callable(create):
+        raise _SummaryWorkflowDispatchError("missing_create_method")
+
+    job_id = getattr(job, "job_id", None)
+    owner_id = getattr(job, "owner_id", None)
+    document_id = getattr(job, "document_id", None)
+    if not all(
+        isinstance(value, str) and value
+        for value in (job_id, owner_id, document_id)
+    ):
+        raise _SummaryWorkflowDispatchError("invalid_job")
+    options = _workflow_options(
+        {
+            "id": job_id,
+            "params": {
+                "job_id": job_id,
+                "owner_id": owner_id,
+                "document_id": document_id,
+            },
+        }
+    )
+
+    # Tối đa hai lần create với cùng job_id cố định; chỉ thử lại khi lookup
+    # xác nhận chắc chắn instance chưa tồn tại.
+    attempts_remaining = 2
+    while attempts_remaining > 0:
+        attempts_remaining -= 1
+        try:
+            await _await_maybe(create(options))
+            return
+        except Exception as exc:
+            classification = await _classify_workflow_instance(
+                binding, job_id
+            )
+            if classification == WORKFLOW_LOOKUP_ACTIVE:
+                return
+            if classification == WORKFLOW_LOOKUP_TERMINAL:
+                raise _SummaryWorkflowTerminalError() from exc
+            if classification == WORKFLOW_LOOKUP_UNKNOWN:
+                raise _SummaryWorkflowDispatchError(
+                    "dispatch_uncertain",
+                    mark_job_failed=False,
+                ) from exc
+            if attempts_remaining > 0:
+                continue
+            raise _SummaryWorkflowDispatchError(
+                "dispatch_failed",
+                mark_job_failed=True,
+            ) from exc
+
+
+def _same_identifier(left: object, right: object) -> bool:
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and bool(left.strip())
+        and left.strip().lower() == right.strip().lower()
+    )
+
+
+def _job_matches_identity(
+    job: object | None,
+    *,
+    job_id: str,
+    owner_id: str,
+    document_id: str,
+) -> bool:
+    if job is None:
+        return False
+    return (
+        _same_identifier(getattr(job, "job_id", None), job_id)
+        and _same_owner(getattr(job, "owner_id", None), owner_id)
+        and _same_identifier(
+            getattr(job, "document_id", None), document_id
+        )
+    )
+
+
+def _reconciliation_for_job_state(
+    job: object,
+) -> DispatchReconciliationResult:
+    status = getattr(job, "status", None)
+    if status == "failed":
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_CONFIRMED_FAILED
+        )
+    if status == "completed":
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_ALREADY_TERMINAL
+        )
+    if status in {"queued", "running"}:
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_UNCONFIRMED
+        )
+    return DispatchReconciliationResult(
+        DISPATCH_RECONCILIATION_UNAVAILABLE
+    )
+
+
+async def _mark_summary_job_dispatch_failed(
+    jobs,
+    job: object,
+    identity: object,
+    *,
+    error_code: str = _WORKFLOW_DISPATCH_FAILED_CODE,
+    from_statuses: tuple[str, ...] = ("queued",),
+) -> DispatchReconciliationResult:
+    job_id = getattr(job, "job_id", None)
+    document_id = getattr(job, "document_id", None)
+    owner_id = getattr(identity, "subject", None)
+    job_owner = getattr(job, "owner_id", None)
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in (job_id, document_id, owner_id)
+    ) or not _same_owner(job_owner, owner_id):
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_MISSING_OR_MISMATCH
+        )
+
+    try:
+        updated = await jobs.update_job(
+            job_id,
+            expected_owner_id=owner_id,
+            expected_document_id=document_id,
+            status="failed",
+            stage="failed",
+            error_code=error_code,
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            from_statuses=from_statuses,
+        )
+    except Exception as exc:
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_UNAVAILABLE, exc
+        )
+
+    if updated is not None:
+        if not _job_matches_identity(
+            updated,
+            job_id=job_id,
+            owner_id=owner_id,
+            document_id=document_id,
+        ):
+            return DispatchReconciliationResult(
+                DISPATCH_RECONCILIATION_MISSING_OR_MISMATCH
+            )
+        return _reconciliation_for_job_state(updated)
+
+    get_job = getattr(jobs, "get_job", None)
+    if not callable(get_job):
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_UNAVAILABLE
+        )
+    try:
+        current = await get_job(
+            job_id,
+            expected_owner_id=owner_id,
+            expected_document_id=document_id,
+        )
+    except Exception as exc:
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_UNAVAILABLE, exc
+        )
+    if current is None:
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_MISSING_OR_MISMATCH
+        )
+    if not _job_matches_identity(
+        current,
+        job_id=job_id,
+        owner_id=owner_id,
+        document_id=document_id,
+    ):
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_MISSING_OR_MISMATCH
+        )
+    status = getattr(current, "status", None)
+    if status in {"completed", "failed"}:
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_ALREADY_TERMINAL
+        )
+    if status in {"queued", "running"}:
+        return DispatchReconciliationResult(
+            DISPATCH_RECONCILIATION_UNCONFIRMED
+        )
+    return DispatchReconciliationResult(
+        DISPATCH_RECONCILIATION_UNAVAILABLE
+    )
+
+
+def _summary_job_accepted_dict(job: object) -> dict[str, object]:
+    return {
+        "job_id": getattr(job, "job_id", None),
+        "document_id": getattr(job, "document_id", None),
+        "status": getattr(job, "status", None),
+        "stage": getattr(job, "stage", None),
+        "progress": getattr(job, "progress", None),
+        "created_at": getattr(job, "created_at", None),
+        "updated_at": getattr(job, "updated_at", None),
+    }
+
+
+def _summary_job_public_dict(job: object) -> dict[str, object]:
+    citations = getattr(job, "citations", [])
+    if not isinstance(citations, list):
+        citations = []
+    return {
+        "job_id": getattr(job, "job_id", None),
+        "document_id": getattr(job, "document_id", None),
+        "status": getattr(job, "status", None),
+        "stage": getattr(job, "stage", None),
+        "progress": getattr(job, "progress", None),
+        "summary_text": getattr(job, "summary_text", None),
+        "citations": list(citations),
+        "error_code": getattr(job, "error_code", None),
+        "created_at": getattr(job, "created_at", None),
+        "started_at": getattr(job, "started_at", None),
+        "completed_at": getattr(job, "completed_at", None),
+        "updated_at": getattr(job, "updated_at", None),
+    }
 
 
 def _same_owner(left: object, right: object) -> bool:
@@ -1604,6 +2068,148 @@ async def ask(request: Request, body: AskRequest):
         "response_time_seconds": round(elapsed, 4),
         "usage": result.usage,
     }
+
+
+@app.post("/documents/{document_id}/summary")
+async def create_document_summary(request: Request, document_id: str):
+    """Tạo summary job đã xác thực và dispatch Workflow theo job_id."""
+    env = _worker_env(request)
+    identity, access_token = await _authenticated_request(request, env)
+    await _enforce_rate_limit(env, identity, SUMMARY_JOB_CREATE_ROUTE)
+
+    try:
+        canonical_document_id = validate_document_id(document_id)
+    except SummaryJobsValidationError as exc:
+        raise _missing_document_http() from exc
+
+    async with _registry_session(env) as registry:
+        record = await _get_active_owned_record(
+            registry, access_token, identity, canonical_document_id
+        )
+    if record is None:
+        raise _missing_document_http()
+    if (
+        record.document_id != canonical_document_id
+        or not _same_owner(record.owner_id, identity.subject)
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Dữ liệu kho tài liệu không hợp lệ.",
+        )
+
+    try:
+        async with AISearchClient.from_env(env) as client:
+            item, item_state, item_error = await _inspect_verified_item(
+                client, record
+            )
+    except AISearchConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="AI Search chưa được cấu hình trên Worker.",
+        ) from exc
+    except AISearchError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Cloudflare AI Search hiện không thể xử lý yêu cầu.",
+        ) from exc
+
+    if item_state == "unavailable":
+        raise HTTPException(
+            status_code=503,
+            detail="Không thể xác minh tài liệu trên Cloudflare AI Search.",
+        ) from item_error
+    if item_state == "missing":
+        raise _missing_document_http()
+    if item_state != "ok":
+        raise HTTPException(
+            status_code=409,
+            detail=_SUMMARY_DOCUMENT_NOT_READY_DETAIL,
+        )
+    if not (
+        item.status == "completed"
+        and _item_filterable(item)
+        and item.chunks_count > 0
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=_SUMMARY_DOCUMENT_NOT_READY_DETAIL,
+        )
+
+    async with _summary_jobs_session(env) as jobs:
+        job = await jobs.create_queued_job(
+            owner_id=identity.subject,
+            document_id=record.document_id,
+        )
+        if (
+            not _same_owner(getattr(job, "owner_id", None), identity.subject)
+            or getattr(job, "document_id", None) != record.document_id
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail=_SUMMARY_UPSTREAM_ERROR_DETAIL,
+            )
+        try:
+            await _dispatch_summary_workflow(env, job)
+        except _SummaryWorkflowTerminalError as exc:
+            await _mark_summary_job_dispatch_failed(
+                jobs,
+                job,
+                identity,
+                error_code=_WORKFLOW_TERMINAL_RECONCILE_CODE,
+                from_statuses=("queued", "running"),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=_SUMMARY_DISPATCH_FAILED_DETAIL,
+            ) from exc
+        except _SummaryWorkflowDispatchError as exc:
+            if exc.mark_job_failed:
+                await _mark_summary_job_dispatch_failed(
+                    jobs, job, identity
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=_SUMMARY_DISPATCH_FAILED_DETAIL,
+            ) from exc
+        content = _summary_job_accepted_dict(job)
+
+    return JSONResponse(
+        status_code=202,
+        content=content,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/summary-jobs/{job_id}")
+async def get_summary_job(request: Request, job_id: str):
+    """Đọc trạng thái summary job của chính người dùng bằng RLS."""
+    env = _worker_env(request)
+    identity, access_token = await _authenticated_request(request, env)
+    await _enforce_rate_limit(env, identity, SUMMARY_JOB_GET_ROUTE)
+
+    try:
+        canonical_job_id = validate_job_id(job_id)
+    except SummaryJobsValidationError as exc:
+        raise _missing_summary_job_http() from exc
+
+    async with _summary_jobs_session(env) as jobs:
+        job = await jobs.get_owned_job(
+            access_token,
+            canonical_job_id,
+            owner_id=identity.subject,
+        )
+    if job is None:
+        raise _missing_summary_job_http()
+    if (
+        not _same_owner(getattr(job, "owner_id", None), identity.subject)
+        or getattr(job, "job_id", None) != canonical_job_id
+    ):
+        raise _missing_summary_job_http()
+
+    return JSONResponse(
+        content=_summary_job_public_dict(job),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _asset_path(path: str) -> str:

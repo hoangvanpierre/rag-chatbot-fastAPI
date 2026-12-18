@@ -656,6 +656,38 @@ class ItemChunk:
         return self.to_dict()[key]
 
 
+@dataclass(frozen=True, slots=True)
+class ItemChunkPage:
+    """Một trang chunk của item AI Search đã được kiểm tra chặt chẽ."""
+
+    chunks: list[ItemChunk]
+    offset: int
+    limit: int
+    count: int
+    total: int
+
+    @property
+    def next_offset(self) -> int:
+        return self.offset + self.count
+
+    @property
+    def done(self) -> bool:
+        return self.next_offset == self.total
+
+    @property
+    def has_more(self) -> bool:
+        return self.next_offset < self.total
+
+    def __iter__(self):
+        return iter(self.chunks)
+
+    def __len__(self) -> int:
+        return len(self.chunks)
+
+    def __getitem__(self, index: int) -> ItemChunk:
+        return self.chunks[index]
+
+
 class AISearchClient:
     """Client bất đồng bộ cho Cloudflare AI Search REST API."""
 
@@ -1550,6 +1582,183 @@ class AISearchClient:
             )
         return chunks
 
+    async def list_item_chunks_page(
+        self,
+        item_id: str,
+        item_key: str,
+        document_id: str,
+        document_name: str | None = None,
+        *,
+        offset: int = 0,
+        page_size: int = DEFAULT_ITEM_CHUNK_PAGE_SIZE,
+        limit: int | None = None,
+        timeout: float | None = None,
+    ) -> ItemChunkPage:
+        """Lấy đúng một trang chunk với kiểm tra offset/count/limit/total.
+
+        Phương thức này là API bổ sung cho Workflow để không phải lưu toàn bộ
+        danh sách chunk vào một step result. Mọi phản hồi sai lệch phân trang,
+        trùng id trong trang, text quá lớn hoặc ownership không khớp đều bị từ
+        chối bằng lỗi đã làm sạch. Việc kiểm tra trùng id/total liên trang và
+        giới hạn tổng text do caller thực hiện qua các trang liên tiếp.
+        """
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError("item_id không được rỗng")
+        normalized_item_id = item_id.strip()
+        if (
+            normalized_item_id in {".", ".."}
+            or any(
+                character in normalized_item_id
+                for character in ("/", "\\")
+            )
+            or any(
+                ord(character) < 32 or ord(character) == 127
+                for character in normalized_item_id
+            )
+        ):
+            raise ValueError("item_id không hợp lệ")
+
+        if not isinstance(item_key, str) or not item_key.strip():
+            raise ValueError("item_key không được rỗng")
+        expected_item_key = item_key.strip()
+
+        if not isinstance(document_id, str) or not document_id.strip():
+            raise ValueError("document_id không được rỗng")
+        expected_document_id = document_id.strip()
+
+        if document_name is None:
+            expected_document_name: str | None = None
+        else:
+            if not isinstance(document_name, str) or not document_name.strip():
+                raise ValueError("document_name không hợp lệ")
+            expected_document_name = document_name.strip()
+
+        if limit is not None:
+            if (
+                page_size != DEFAULT_ITEM_CHUNK_PAGE_SIZE
+                and page_size != limit
+            ):
+                raise ValueError("Chỉ truyền một trong page_size hoặc limit")
+            page_size = limit
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or not 1 <= page_size <= MAX_ITEM_CHUNK_PAGE_SIZE
+        ):
+            raise ValueError(
+                f"page_size phải nằm trong khoảng 1-{MAX_ITEM_CHUNK_PAGE_SIZE}"
+            )
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < 0
+            or offset > MAX_ITEM_CHUNKS
+        ):
+            raise ValueError(
+                f"offset phải nằm trong khoảng 0-{MAX_ITEM_CHUNKS}"
+            )
+        request_timeout = _positive_timeout(timeout)
+
+        url = self._url(
+            f"/items/{quote(normalized_item_id, safe='')}/chunks"
+        )
+        params = {"limit": page_size, "offset": offset}
+        request_kwargs: dict[str, Any] = {"params": params}
+        if request_timeout is not None:
+            request_kwargs["timeout"] = request_timeout
+        payload = await self._request_json("GET", url, **request_kwargs)
+
+        if payload.get("success") is not True:
+            raise AISearchError(
+                "Cloudflare AI Search trả về cờ success không hợp lệ.",
+                reason_code="provider_chunks_invalid_success",
+            )
+
+        raw_chunks = payload.get("result")
+        if not isinstance(raw_chunks, list):
+            raise AISearchError(
+                "Cloudflare AI Search trả về danh sách chunk không hợp lệ.",
+                reason_code="provider_chunks_result_not_array",
+            )
+
+        result_info = payload.get("result_info")
+        if not isinstance(result_info, Mapping):
+            raise AISearchError(
+                "Cloudflare AI Search trả về thiếu result_info.",
+                reason_code="provider_chunks_result_info_missing",
+            )
+        count = self._result_info_int(result_info, "count")
+        reported_limit = self._result_info_int(result_info, "limit")
+        result_offset = self._result_info_int(result_info, "offset")
+        total = self._result_info_int(result_info, "total")
+
+        if reported_limit != page_size:
+            raise AISearchError(
+                "Cloudflare AI Search trả về limit không khớp yêu cầu.",
+                reason_code="provider_chunks_result_info_invalid",
+            )
+        if result_offset != offset:
+            raise AISearchError(
+                "Cloudflare AI Search trả về offset không khớp yêu cầu.",
+                reason_code="provider_chunks_result_info_invalid",
+            )
+        if count != len(raw_chunks) or count > reported_limit:
+            raise AISearchError(
+                "Cloudflare AI Search trả về count không khớp kết quả.",
+                reason_code="provider_chunks_count_inconsistent",
+            )
+        if total > MAX_ITEM_CHUNKS:
+            raise AISearchError(
+                "Cloudflare AI Search trả về quá nhiều chunk.",
+                reason_code="provider_chunks_limit_exceeded",
+            )
+        if offset + count > total:
+            raise AISearchError(
+                "Cloudflare AI Search trả về phạm vi chunk không hợp lệ.",
+                reason_code="provider_chunks_count_inconsistent",
+            )
+        if count == 0 and offset < total:
+            raise AISearchError(
+                "Phân trang chunk của Cloudflare AI Search không tiến triển.",
+                reason_code="provider_chunks_pagination_stalled",
+            )
+
+        chunks: list[ItemChunk] = []
+        seen_ids: set[str] = set()
+        page_text_bytes = 0
+        for raw_chunk in raw_chunks:
+            chunk = self._parse_item_chunk(
+                raw_chunk,
+                expected_item_key=expected_item_key,
+                expected_document_id=expected_document_id,
+                expected_document_name=expected_document_name,
+            )
+            chunk_text_bytes = len(chunk.text.encode("utf-8"))
+            if (
+                page_text_bytes + chunk_text_bytes
+                > MAX_ITEM_CHUNK_TOTAL_TEXT_BYTES
+            ):
+                raise AISearchError(
+                    "Tổng dung lượng text chunk vượt quá giới hạn cho phép.",
+                    reason_code="provider_chunks_text_limit_exceeded",
+                )
+            page_text_bytes += chunk_text_bytes
+            if chunk.chunk_id in seen_ids:
+                raise AISearchError(
+                    "Cloudflare AI Search trả về chunk id trùng lặp.",
+                    reason_code="provider_chunk_duplicate_id",
+                )
+            seen_ids.add(chunk.chunk_id)
+            chunks.append(chunk)
+
+        return ItemChunkPage(
+            chunks=chunks,
+            offset=offset,
+            limit=page_size,
+            count=count,
+            total=total,
+        )
+
     async def find_item_by_key(
         self,
         key: str,
@@ -1820,6 +2029,33 @@ async def list_item_chunks(
             item_key,
             document_id,
             document_name,
+            page_size=page_size,
+            limit=limit,
+            timeout=timeout,
+        )
+
+
+async def list_item_chunks_page(
+    env: object | None,
+    item_id: str,
+    item_key: str,
+    document_id: str,
+    document_name: str | None = None,
+    *,
+    offset: int = 0,
+    page_size: int = DEFAULT_ITEM_CHUNK_PAGE_SIZE,
+    limit: int | None = None,
+    timeout: float | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> ItemChunkPage:
+    """Wrapper tiện dụng: lấy đúng một trang chunk của item."""
+    async with AISearchClient.from_env(env, http_client=http_client) as client:
+        return await client.list_item_chunks_page(
+            item_id,
+            item_key,
+            document_id,
+            document_name,
+            offset=offset,
             page_size=page_size,
             limit=limit,
             timeout=timeout,

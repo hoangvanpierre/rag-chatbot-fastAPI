@@ -29,6 +29,8 @@ the remaining production-readiness work.
   - `OPENROUTER_MODEL`, `OPENROUTER_MAX_TOKENS`, `OPENROUTER_TIMEOUT_SECONDS`
   - `SUPABASE_URL`, `SUPABASE_JWT_AUDIENCE`
   - `SUPABASE_PUBLISHABLE_KEY` (publishable key only; never a service-role/secret key)
+  - `SUPABASE_SECRET_KEY` (new `sb_secret_...` backend secret only; never accepted
+    in user-scoped requests and never forwarded to clients)
 - No credential is hardcoded, logged, returned to clients, or placed in an
   exception message.
 - `GET /api/ai-search/status` returns only `{"configured": boolean}`. It does
@@ -183,6 +185,83 @@ Postgres, not in AI Search metadata:
 - Revoked, unregistered, legacy, missing, ambiguous, and metadata-mismatched
   items are excluded. Legacy AI Search documents are never automatically
   assigned or backfilled.
+### Summary jobs API and Cloudflare Workflow (Task 2.2)
+
+- **Database boundary:** `cloudflare/migrations/20261218_rag_summary_jobs.sql`
+  creates `public.rag_summary_jobs` with RLS enabled, owner-only `SELECT` for
+  `authenticated`, and no user `INSERT`, `UPDATE`, or `DELETE` privileges or
+  policies. `service_role` receives only `SELECT`, `INSERT`, and `UPDATE`; no
+  `DELETE`. A composite foreign key enforces that `(document_id, owner_id)`
+  matches the immutable `rag_documents` ledger, and a partial unique index
+  prevents duplicate active (`queued`/`running`) jobs per owner/document.
+- **Additive service read migration:**
+  `cloudflare/migrations/20261218_rag_documents_service_read.sql` grants only
+  `SELECT` on `public.rag_documents` to `service_role` so the Workflow can
+  re-check document ownership/revocation. It does not modify ownership policies,
+  the revocation trigger, or existing grants, and does not grant writes.
+- **Strict credential separation:** `cloudflare/supabase_summary_jobs.py`
+  validates that `SUPABASE_SECRET_KEY` uses the new `sb_secret_...` format and
+  rejects legacy `service_role` keys, JWTs, publishable keys, short keys, and
+  whitespace. User-scoped reads send `apikey: SUPABASE_PUBLISHABLE_KEY` with the
+  verified user's `Authorization: Bearer <access token>`. Backend operations
+  send `apikey` and `Authorization` as the secret key only; they never accept or
+  forward a user JWT. Responses are size-capped and errors expose only fixed
+  sanitized codes, never PostgREST bodies, tokens, or the secret key.
+- **Job creation API:** `POST /documents/{document_id}/summary` requires a
+  verified JWT, uses rate-limit weight `5`, validates the document UUID, checks
+  user-scoped registry ownership and `revoked_at IS NULL`, verifies the exact AI
+  Search item is `completed`, filterable, and has chunks, and rejects items that
+  are not ready. The Worker ignores any client-supplied `owner_id` and creates
+  jobs only with the authenticated JWT subject. Concurrent duplicate creation is
+  resolved through the partial unique index by returning the existing active
+  job. Responses return HTTP `202` with a minimal job representation and
+  `Cache-Control: no-store`.
+- **Workflow dispatch:** only `job_id`, `owner_id`, and `document_id` are sent in
+  Workflow parameters; access tokens, secrets, prompts, and document contents
+  are never included. The deterministic Workflow instance ID is `job_id` and is
+  reused for every bounded retry. Dispatch reconciliation recognizes all
+  documented non-terminal workflow states (`queued`, `running`, `waiting`,
+  `waitingForPause`, `paused`) as existing instances; paused instances are never
+  reported as actively executing and are not failed merely for being paused.
+  Terminal instances (`complete`, `errored`, `terminated`) are reconciled
+  conditionally against active DB jobs without overwriting terminal rows.
+  Definitive not-found requires the installed runtime's `WorkflowError` with
+  `instance.not_found`; ambiguous lookup results leave the DB job active and
+  never trigger a new instance. Dispatch-failure reconciliation does not swallow
+  database update exceptions and reads back unconfirmed updates to distinguish
+  confirmed failure, already-terminal, active-unconfirmed, missing/mismatched,
+  and unavailable states; generic client-safe errors are preserved.
+- **Job status API:** `GET /summary-jobs/{job_id}` requires a verified JWT, uses
+  low-cost rate-limit weight `1`, queries with the publishable key plus the
+  user's access token so RLS applies, and additionally validates the returned
+  `owner_id` and `job_id`. Missing jobs and jobs belonging to another user both
+  return `404` with the same generic detail. Responses include status, stage,
+  progress, summary text, citations, sanitized error code, and timestamps with
+  `Cache-Control: no-store`. No list, cancel, or history route is added.
+- **Workflow safety:** `SummaryWorkflow` strictly validates the event payload
+  keys/UUIDs before any DB access; invalid/untrusted events perform no database
+  updates. Job load failures distinguish configuration, authorization, transient
+  transport, missing job, and owner/document mismatch; transient lookup failures
+  remain retryable, and configuration/authorization failures explicitly do not
+  claim finalization because the existing DB job may remain active until the
+  underlying problem is fixed and reconciliation runs. Only after a valid job is
+  loaded does an execution failure use the durable `finalize-summary-job-failure`
+  step, which conditionally transitions `queued`/`running` to `failed` with
+  sanitized `workflow_execution_failed`, never overwrites `completed`/`failed`,
+  and surfaces finalization persistence failures instead of pretending success.
+  Required transitions that return `None` are read back and retried through
+  Workflow step retries when the job is still active; the Workflow never returns
+  a successful result while a required transition remains unconfirmed. Fallback
+  finalization preserves source-document error codes and
+  `summary_pipeline_not_implemented`.
+  The Workflow re-checks that the source document exists, belongs to the expected
+  owner, is not revoked, and uses stable named awaited `step.do` steps. Because
+  the Task 3 map-reduce and OpenRouter pipeline is not implemented yet, the
+  Workflow explicitly transitions the job to `failed` with
+  `error_code = summary_pipeline_not_implemented` instead of leaving it
+  `running`, fabricating a summary, or reporting success. No tokens, secrets,
+  document contents, or generated summaries are logged.
+
 ### Frontend Supabase Auth session flow (Task 1.3)
 
 `cloudflare/static/index.html` loads the pinned Supabase JavaScript SDK v2 UMD
@@ -307,11 +386,12 @@ database is added.
   produced by `_authenticated_request()`. It is never derived from a
   client-provided user ID, email address, document ID, IP address, or access
   token.
-- The four expensive protected routes share one weighted allowance and the same
-  key/binding: `GET /documents` has weight `1`, `POST /api/search` weight `4`,
-  `POST /upload-pdf` weight `5`, and `POST /ask` weight `10`. The limiter runs
-  after JWT authentication/verification and before registry, AI Search, upload,
-  retrieval, or OpenRouter work.
+- The protected routes share one weighted allowance and the same key/binding:
+  `GET /documents` has weight `1`, `GET /summary-jobs/{job_id}` weight `1`,
+  `POST /api/search` weight `4`, `POST /documents/{document_id}/summary` weight
+  `5`, `POST /upload-pdf` weight `5`, and `POST /ask` weight `10`. The limiter
+  runs after JWT authentication/verification and before registry, AI Search,
+  summary-job persistence/dispatch, upload, retrieval, or OpenRouter work.
 - A false `success` result returns HTTP `429` with a generic Vietnamese JSON
   detail message. A missing binding, malformed result, JavaScript conversion
   failure, or rejected/failed `.limit()` call fails closed with a generic
@@ -390,9 +470,16 @@ frontends are intentionally separate copies.
   3-attempt, 50 ms exact-key retry window is provisional; staging must measure
   actual latency and validate or tune the retry window before production
   reliance.
-- The RLS migration `cloudflare/migrations/20261215_rag_documents.sql` is a
-  review/application artifact and was not executed by the test suite; staging
-  verification with two real users is required before production rollout.
+- The RLS migrations (`20261215_rag_documents.sql`,
+  `20261218_rag_summary_jobs.sql`, and
+  `20261218_rag_documents_service_read.sql`) are review/application artifacts
+  and were not executed by the test suite; staging verification with two real
+  users is required before production rollout.
+- Summary job execution is infrastructure-only in Task 2.2: the Workflow
+  deliberately marks jobs `failed` with `summary_pipeline_not_implemented` until
+  Task 3 implements the map-reduce/OpenRouter pipeline. Cloudflare Workflow
+  binding behavior and dispatch ambiguity handling are covered offline with
+  mocked bindings/transports and still require staging verification.
 - Access identity and Supabase identity are independent; the Worker does not
   map an Access email to a Supabase `sub`.
 - No WAF custom rules, Turnstile, or bot protection are configured.

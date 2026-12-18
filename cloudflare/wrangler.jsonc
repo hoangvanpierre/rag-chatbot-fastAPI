@@ -2,9 +2,16 @@
   "name": "rag-chatbot-cloudflare",
   "main": "worker.py",
   "compatibility_date": "2026-12-09",
-  "compatibility_flags": ["python_workers", "fetch_redirect_error"],
+  "compatibility_flags": ["python_workers", "python_workflows", "fetch_redirect_error"],
   "workers_dev": true,
   "preview_urls": false,
+  "workflows": [
+    {
+      "name": "summary-workflow",
+      "binding": "SUMMARY_WORKFLOW",
+      "class_name": "SummaryWorkflow"
+    }
+  ],
   "assets": {
     "directory": "./static",
     "binding": "ASSETS",

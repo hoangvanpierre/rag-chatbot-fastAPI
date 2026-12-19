@@ -1,0 +1,3 @@
+# Supabase CLI local state (linked project refs, credentials, temp files)
+.branches
+.temp

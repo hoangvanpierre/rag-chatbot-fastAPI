@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
-SUMMARY_JOBS_MIGRATION = MIGRATIONS / "20261218_rag_summary_jobs.sql"
-RAG_DOCUMENTS_MIGRATION = MIGRATIONS / "20261215_rag_documents.sql"
+MIGRATIONS = (
+    Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+)
+SUMMARY_JOBS_MIGRATION = MIGRATIONS / "20261218000000_rag_summary_jobs.sql"
+RAG_DOCUMENTS_MIGRATION = MIGRATIONS / "20261215000000_rag_documents.sql"
 
 
 def read_sql(path: Path) -> str:

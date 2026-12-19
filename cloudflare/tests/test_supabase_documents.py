@@ -47,9 +47,10 @@ OTHER_DOC_ID = "22222222-2222-4222-8222-222222222222"
 CREATED_AT = "2026-12-15T00:00:00+00:00"
 REVOKED_AT = "2026-12-15T01:00:00+00:00"
 MIGRATION = (
-    Path(__file__).resolve().parents[1]
+    Path(__file__).resolve().parents[2]
+    / "supabase"
     / "migrations"
-    / "20261215_rag_documents.sql"
+    / "20261215000000_rag_documents.sql"
 )
 
 

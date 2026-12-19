@@ -187,7 +187,7 @@ Postgres, not in AI Search metadata:
   assigned or backfilled.
 ### Summary jobs API and Cloudflare Workflow (Task 2.2)
 
-- **Database boundary:** `cloudflare/migrations/20261218_rag_summary_jobs.sql`
+- **Database boundary:** `supabase/migrations/20261218000000_rag_summary_jobs.sql`
   creates `public.rag_summary_jobs` with RLS enabled, owner-only `SELECT` for
   `authenticated`, and no user `INSERT`, `UPDATE`, or `DELETE` privileges or
   policies. `service_role` receives only `SELECT`, `INSERT`, and `UPDATE`; no
@@ -195,7 +195,7 @@ Postgres, not in AI Search metadata:
   matches the immutable `rag_documents` ledger, and a partial unique index
   prevents duplicate active (`queued`/`running`) jobs per owner/document.
 - **Additive service read migration:**
-  `cloudflare/migrations/20261218_rag_documents_service_read.sql` grants only
+  `supabase/migrations/20261218000001_rag_documents_service_read.sql` grants only
   `SELECT` on `public.rag_documents` to `service_role` so the Workflow can
   re-check document ownership/revocation. It does not modify ownership policies,
   the revocation trigger, or existing grants, and does not grant writes.
@@ -470,11 +470,12 @@ frontends are intentionally separate copies.
   3-attempt, 50 ms exact-key retry window is provisional; staging must measure
   actual latency and validate or tune the retry window before production
   reliance.
-- The RLS migrations (`20261215_rag_documents.sql`,
-  `20261218_rag_summary_jobs.sql`, and
-  `20261218_rag_documents_service_read.sql`) are review/application artifacts
-  and were not executed by the test suite; staging verification with two real
-  users is required before production rollout.
+- The RLS migrations (`20261215000000_rag_documents.sql`,
+  `20261218000000_rag_summary_jobs.sql`, and
+  `20261218000001_rag_documents_service_read.sql`) are review/application
+  artifacts under `supabase/migrations/` and were not executed by the test
+  suite; staging verification with two real users is required before production
+  rollout.
 - Summary job execution is infrastructure-only in Task 2.2: the Workflow
   deliberately marks jobs `failed` with `summary_pipeline_not_implemented` until
   Task 3 implements the map-reduce/OpenRouter pipeline. Cloudflare Workflow

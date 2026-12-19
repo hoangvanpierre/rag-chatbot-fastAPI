@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
-SERVICE_READ_MIGRATION = (
-    MIGRATIONS / "20261218_rag_documents_service_read.sql"
+MIGRATIONS = (
+    Path(__file__).resolve().parents[2] / "supabase" / "migrations"
 )
-RAG_DOCUMENTS_MIGRATION = MIGRATIONS / "20261215_rag_documents.sql"
+SERVICE_READ_MIGRATION = (
+    MIGRATIONS / "20261218000001_rag_documents_service_read.sql"
+)
+RAG_DOCUMENTS_MIGRATION = MIGRATIONS / "20261215000000_rag_documents.sql"
 
 
 def normalized(path: Path) -> str:
